@@ -63,6 +63,33 @@ pub struct Indexed {
     pub status: Status,
 }
 
+/// The index's writer. After an error (a full or failing disk) tantivy's own
+/// refuses everything: it is let go of, and a new one is made at the next
+/// write.
+struct Writer {
+    inner: Option<IndexWriter>,
+    /// The files written or removed since the last commit: lost with the
+    /// writer when it fails.
+    pending: Vec<u64>,
+    /// What failed writers lost, until `take_lost`.
+    lost: Vec<u64>,
+}
+
+impl Writer {
+    fn run<T>(&mut self, index: &Index, f: impl FnOnce(&mut IndexWriter) -> tantivy::Result<T>) -> tantivy::Result<T> {
+        if self.inner.is_none() {
+            self.inner = Some(index.writer_with_num_threads(1, WRITER_HEAP)?);
+        }
+        let result = f(self.inner.as_mut().expect("made above"));
+        if result.is_err() {
+            // dropped before the next is made: it holds the folder's lock
+            self.inner = None;
+            self.lost.append(&mut self.pending);
+        }
+        result
+    }
+}
+
 /// `(volume letter, MFT record)` → document key.
 pub fn key(letter: char, record: u64) -> u64 {
     ((letter as u64) << 48) | (record & 0xFFFF_FFFF_FFFF)
@@ -84,7 +111,7 @@ struct Fields {
 pub struct ContentIndex {
     index: Index,
     reader: IndexReader,
-    writer: Mutex<IndexWriter>,
+    writer: Mutex<Writer>,
     f: Fields,
 }
 
@@ -164,6 +191,7 @@ impl ContentIndex {
         index.tokenizers().register(TOKENIZER, WordTokenizer { split_code: true });
         let writer = index.writer_with_num_threads(1, WRITER_HEAP)?;
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
+        let writer = Writer { inner: Some(writer), pending: Vec::new(), lost: Vec::new() };
         Ok(ContentIndex { index, reader, writer: Mutex::new(writer), f })
     }
 
@@ -192,32 +220,49 @@ impl ContentIndex {
 
     /// Adds or replaces a file.
     pub fn put(&self, key: u64, what: Indexed, text: &str) -> tantivy::Result<()> {
-        let w = self.writer.lock();
-        w.delete_term(Term::from_field_u64(self.f.key, key));
-        w.add_document(doc!(
-            self.f.key => key,
-            self.f.size => what.size,
-            self.f.modified => what.modified as u64,
-            self.f.status => what.status as u64,
-            self.f.body => text,
-        ))?;
+        let mut w = self.writer.lock();
+        w.pending.push(key);
+        w.run(&self.index, |w| {
+            w.delete_term(Term::from_field_u64(self.f.key, key));
+            w.add_document(doc!(
+                self.f.key => key,
+                self.f.size => what.size,
+                self.f.modified => what.modified as u64,
+                self.f.status => what.status as u64,
+                self.f.body => text,
+            ))
+        })?;
         Ok(())
     }
 
-    pub fn remove(&self, key: u64) {
-        self.writer.lock().delete_term(Term::from_field_u64(self.f.key, key));
+    pub fn remove(&self, key: u64) -> tantivy::Result<()> {
+        let mut w = self.writer.lock();
+        w.pending.push(key);
+        w.run(&self.index, |w| {
+            w.delete_term(Term::from_field_u64(self.f.key, key));
+            Ok(())
+        })
     }
 
     /// Makes the changes durable and visible to searches.
     pub fn commit(&self) -> tantivy::Result<()> {
-        self.writer.lock().commit()?;
+        let mut w = self.writer.lock();
+        w.run(&self.index, |w| w.commit())?;
+        w.pending.clear();
+        drop(w);
         self.reader.reload()
     }
 
     /// Removes everything (e.g. the indexed folders changed completely).
     pub fn clear(&self) -> tantivy::Result<()> {
-        self.writer.lock().delete_all_documents()?;
+        self.writer.lock().run(&self.index, |w| w.delete_all_documents())?;
         self.commit()
+    }
+
+    /// The files whose last change was lost to an error since the last call:
+    /// the index has them as they were before (or not at all).
+    pub fn take_lost(&self) -> Vec<u64> {
+        std::mem::take(&mut self.writer.lock().lost)
     }
 
     pub fn docs(&self) -> u64 {
@@ -456,7 +501,7 @@ mod tests {
 
         // replace: the old text is gone
         idx.put(key('C', 10), ok(9), "Ofertă de preț").unwrap();
-        idx.remove(key('D', 10));
+        idx.remove(key('D', 10)).unwrap();
         idx.commit().unwrap();
         assert!(keys("factura").is_empty());
         assert_eq!(keys("oferta"), [key('C', 10)]);
@@ -519,6 +564,29 @@ mod tests {
             assert_eq!(idx.search("contract", 5).unwrap().total, 1);
             assert!(dir.path().join("photo-tags.txt").exists());
         }
+    }
+
+    #[test]
+    fn writing_goes_on_after_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = ContentIndex::open(dir.path()).unwrap();
+        idx.put(key('C', 1), ok(1), "contract").unwrap();
+        idx.commit().unwrap();
+        idx.put(key('C', 2), ok(1), "invoice").unwrap();
+        idx.remove(key('C', 1)).unwrap();
+        // the disk is full
+        let full = || std::io::Error::other("full");
+        assert!(idx.writer.lock().run(&idx.index, |_| Err::<(), _>(full().into())).is_err());
+        // what was not committed is lost, and said so once
+        assert_eq!(idx.take_lost(), [key('C', 2), key('C', 1)]);
+        assert!(idx.take_lost().is_empty());
+        // there is room again: a new writer, and the index as committed before
+        idx.put(key('C', 3), ok(1), "receipt").unwrap();
+        idx.commit().unwrap();
+        let mut keys: Vec<u64> = idx.known().unwrap().into_keys().collect();
+        keys.sort();
+        assert_eq!(keys, [key('C', 1), key('C', 3)]);
+        assert!(idx.take_lost().is_empty());
     }
 
     #[test]

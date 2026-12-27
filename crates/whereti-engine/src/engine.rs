@@ -921,7 +921,7 @@ impl Worker {
         };
         if let Some(idx) = self.shared.index.read().as_ref() {
             if let Some(c) = self.shared.content.get() {
-                c.note_changes(idx, v, &records);
+                c.note_changes(idx, v, &records, &batch.own);
             }
             self.shared.activity.note(idx, v, &records);
         }
@@ -1031,7 +1031,8 @@ impl Worker {
                 }
                 let records: Vec<u64> = self.open[v].iter().copied().collect();
                 let info = self.shared.index.read().as_ref().expect("index").volumes()[v];
-                let batch = Batch { records, created: HashSet::new() };
+                let own = records.iter().copied().collect();
+                let batch = Batch { records, created: HashSet::new(), own };
                 if let Err(e) = self.apply_batch(v, batch, info.journal_id, info.next_usn) {
                     self.log(format!("{}: re-reading open files: {e}", info.letter()));
                 }

@@ -89,6 +89,9 @@ impl RecordSource for Prefetched {
 pub struct Batch {
     pub records: Vec<u64>,
     pub created: HashSet<u64>,
+    /// Those with a change of their own. The others are folders, read again
+    /// because something inside them changed.
+    pub own: HashSet<u64>,
 }
 
 impl Batch {
@@ -97,6 +100,7 @@ impl Batch {
         for c in changes {
             self.records.push(c.record);
             self.records.push(c.parent);
+            self.own.insert(c.record);
             if c.reason & USN_REASON_FILE_CREATE != 0 {
                 self.created.insert(c.record);
             }

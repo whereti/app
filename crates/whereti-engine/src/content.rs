@@ -92,6 +92,8 @@ const MAX_SEARCH_DEPTH: usize = 20_000;
 /// file written all the time, such as a game's settings, would otherwise
 /// plan a round every check).
 const DIRTY_GAP: Duration = Duration::from_secs(60);
+/// After an error (a full disk), the next round comes this soon.
+const ERROR_RETRY: Duration = Duration::from_secs(5 * 60);
 /// A model that failed (search by meaning, photo tags) is tried again
 /// after this long, with one small question first.
 const MODEL_RETRY: Duration = Duration::from_secs(60 * 60);
@@ -344,7 +346,9 @@ impl Content {
 
     /// Called after each journal batch with the records it touched: is any
     /// of them a document in the content folders (or one we indexed)?
-    pub(crate) fn note_changes(&self, idx: &NameIndex, vol: usize, records: &[u64]) {
+    /// `own`: those that changed themselves; the other records are folders
+    /// something changed in, which is no news about them.
+    pub(crate) fn note_changes(&self, idx: &NameIndex, vol: usize, records: &[u64], own: &HashSet<u64>) {
         if self.dirty.load(Ordering::Relaxed) || self.index().is_none() || vol >= idx.volumes().len() {
             return;
         }
@@ -384,6 +388,9 @@ impl Content {
             }
             let Some(e) = entry else { continue };
             let is_dir = idx.is_dir(e);
+            if is_dir && !own.contains(&r) {
+                continue;
+            }
             if !is_dir {
                 // hidden, system, cloud-only and noise files are never indexed
                 if idx.flags(e) & SKIP != 0 {
@@ -933,10 +940,13 @@ impl Content {
         }
         let mut forced = true;
         let mut last_round = Instant::now();
+        let mut failed = false;
         while !self.stopping() {
             // changes seen in the journal: a round, at most every DIRTY_GAP
             let dirty = self.dirty.load(Ordering::Relaxed) && last_round.elapsed() >= DIRTY_GAP;
-            if forced || dirty || last_round.elapsed() >= SAFETY_ROUND {
+            let again = failed && last_round.elapsed() >= ERROR_RETRY;
+            if forced || dirty || again || last_round.elapsed() >= SAFETY_ROUND {
+                failed = false;
                 // what changes from now on asks for the next round
                 self.dirty.store(false, Ordering::Relaxed);
                 last_round = Instant::now();
@@ -968,6 +978,12 @@ impl Content {
                     Err(e) => {
                         shared.log.log(format!("content: {e}"));
                         self.set_state(&format!("error: {e}"));
+                        failed = true;
+                        // what was not written yet is read again
+                        match index.known() {
+                            Ok(k) => as_written(k, index.take_lost(), &mut known, &mut forgotten),
+                            Err(e) => shared.log.log(format!("content: the index cannot be read again ({e})")),
+                        }
                     }
                 }
                 // what is in the index: also what waits to be read again
@@ -1016,6 +1032,7 @@ impl Content {
         // photos, pictures, music and videos: not counted as documents
         *self.not_documents.lock() = wanted.values().filter(|c| c.media_only || c.photo_only || is_picture(&c.path)).map(|c| c.key).collect();
         self.locked.lock().retain(|k, _| wanted.contains_key(k));
+        self.failed_once.lock().retain(|k, _| wanted.contains_key(k));
         let crashed = {
             let mut crashed = self.crashed.lock();
             if crashed.tidy(&wanted, known) {
@@ -1058,7 +1075,7 @@ impl Content {
         }
         let removed = gone_keys(known, forgotten, &|k| wanted.contains_key(&k));
         for k in &removed {
-            index.remove(*k);
+            index.remove(*k).map_err(|e| e.to_string())?;
             known.remove(k);
             forgotten.remove(k);
         }
@@ -1106,15 +1123,26 @@ impl Content {
         let now = system::date_ctx().now;
         // documents that need the missing extractor, unchanged since: they wait for it
         let waiting: HashMap<u64, (u64, u32)> = if sandbox.is_none() { self.no_sandbox.lock().clone() } else { HashMap::new() };
+        // Dates are kept in minutes: a file written in this very minute may
+        // be written again before it ends, with nothing to tell the two
+        // apart. It is read once the minute is over.
+        let mut this_minute = false;
         let mut todo: Vec<Candidate> = wanted
             .into_values()
             .filter(|c| known.get(&c.key).is_none_or(|i| i.size != c.size || i.modified != c.modified))
+            .filter(|c| {
+                this_minute |= c.modified == now;
+                c.modified != now
+            })
             // a mailbox that changed: again only once its date moved a day on
             .filter(|c| !is_mailbox(&c.path) || known.get(&c.key).is_none_or(|i| now >= i.modified.saturating_add(MAILBOX_EVERY)))
             .filter(|c| waiting.get(&c.key) != Some(&(c.size, c.modified)))
             .chain(props_missing)
             .chain(meaning_missing)
             .collect();
+        if this_minute {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         let tz = system::date_ctx().tz_offset;
         // Text first: while documents wait to be read, this round reads only
         // their text, quickly; photos and meaning (the slow models) come in
@@ -2578,6 +2606,20 @@ fn forget(known: &mut HashMap<u64, Indexed>, forgotten: &mut HashMap<u64, Indexe
     });
 }
 
+/// After a write failed: `known` is what the index really has (`written`).
+/// The files whose change was lost, and those that already waited, are to be
+/// read again.
+fn as_written(
+    mut written: HashMap<u64, Indexed>,
+    lost: Vec<u64>,
+    known: &mut HashMap<u64, Indexed>,
+    forgotten: &mut HashMap<u64, Indexed>,
+) {
+    let again: HashSet<u64> = lost.into_iter().chain(forgotten.drain().map(|(k, _)| k)).collect();
+    forget(&mut written, forgotten, |k, _| again.contains(&k));
+    *known = written;
+}
+
 /// The keys to remove from the index: files indexed, or forgotten to be
 /// read again, that are no longer wanted.
 fn gone_keys(known: &HashMap<u64, Indexed>, forgotten: &HashMap<u64, Indexed>, wanted: &impl Fn(u64) -> bool) -> Vec<u64> {
@@ -2708,6 +2750,18 @@ pub fn validate_folders(paths: &[String]) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_a_failed_write_lost_is_read_again() {
+        let file = |modified| Indexed { size: 1, modified, status: Status::Ok };
+        // 1 was committed; 2 replaced and 3 added since; 4 waited to be read again
+        let mut known = HashMap::from([(1, file(1)), (2, file(9)), (3, file(9))]);
+        let mut forgotten = HashMap::from([(4, file(1))]);
+        let written = HashMap::from([(1, file(1)), (2, file(1)), (4, file(1))]);
+        as_written(written, vec![2, 3], &mut known, &mut forgotten);
+        assert_eq!(known, HashMap::from([(1, file(1))]));
+        assert_eq!(forgotten, HashMap::from([(2, file(1)), (4, file(1))]));
+    }
+
     use super::*;
     use whereti_query::{parse, DateCtx};
 
