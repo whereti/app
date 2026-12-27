@@ -8,7 +8,8 @@
 //!   again from now. Only the search window checks, and it runs once.
 //! - **What it sends:** `GET https://whereti.com/latest.json`, a public file,
 //!   and nothing else: no version, no identifier, no cookies (switched off in
-//!   WinHTTP).
+//!   WinHTTP). If whereti.com does not answer, or answers with something
+//!   else, the same file is read once from the site's repository on GitHub.
 //! - **What it trusts:** from that file, only a version number (digits and
 //!   dots), one line of text shown as text, and whether the version is
 //!   important. The page a click opens is whereti.com's download
@@ -16,14 +17,17 @@
 //! - Settings can turn the check off; then nothing is ever sent.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use parking_lot::Mutex;
 
-const ENDPOINT: &str = "https://whereti.com/latest.json";
+/// Where the file is read, in this order: the site, then the repository the
+/// site is built from.
+const ENDPOINTS: [&str; 2] =
+    ["https://whereti.com/latest.json", "https://raw.githubusercontent.com/whereti/website/main/public/latest.json"];
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DAY_SECS: u64 = 24 * 3600;
 /// How often the window looks at the day gate (a file read, nothing sent).
@@ -49,9 +53,9 @@ pub struct Updater {
     /// "In a week" on the banner: for which version, and when (kept in
     /// memory, written to update.txt when chosen).
     later: Option<(String, u64)>,
-    /// When the last check went out, as Unix seconds, kept here so Settings
-    /// does not read the file every frame.
-    last_check: Option<u64>,
+    /// When a check last got an answer, as Unix seconds (0: never), kept here
+    /// so Settings does not read the file every frame.
+    last_answer: Arc<AtomicU64>,
 }
 
 fn state_file() -> PathBuf {
@@ -124,7 +128,11 @@ fn now_secs() -> u64 {
 /// read past.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Saved {
+    /// When the last check went out, answered or not.
     last_check: Option<u64>,
+    /// When a check last got an answer. A file from before 1.4.0 has no such
+    /// line: its last check stands for it.
+    last_answer: Option<u64>,
     offer: Option<Offer>,
     /// The banner was put off: for which version, and when.
     later: Option<(String, u64)>,
@@ -135,9 +143,14 @@ impl Saved {
         let mut s = Saved::default();
         let Ok(text) = std::fs::read_to_string(path) else { return s };
         let (mut version, mut notes, mut important) = (None, String::new(), false);
+        let mut answered = false;
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("last_check", v)) => s.last_check = v.trim().parse().ok(),
+                Some(("last_answer", v)) => {
+                    answered = true;
+                    s.last_answer = v.trim().parse().ok().filter(|&t| t > 0);
+                }
                 Some(("offer_version", v)) => version = Some(v.trim().to_string()),
                 Some(("offer_notes", v)) => notes = clean_notes(&v.replace("\\n", "\n")),
                 Some(("offer_important", v)) => important = v.trim() == "1",
@@ -150,6 +163,9 @@ impl Saved {
         if let Some(version) = version {
             s.offer = Some(Offer { version, notes, important });
         }
+        if !answered {
+            s.last_answer = s.last_check;
+        }
         s
     }
 
@@ -160,6 +176,7 @@ impl Saved {
         if let Some(t) = self.last_check {
             text.push_str(&format!("last_check={t}\n"));
         }
+        text.push_str(&format!("last_answer={}\n", self.last_answer.unwrap_or(0)));
         if let Some(o) = &self.offer {
             text.push_str(&format!(
                 "offer_version={}\noffer_notes={}\noffer_important={}\n",
@@ -195,8 +212,8 @@ impl Updater {
         Updater {
             offer: Arc::new(Mutex::new(still_offered(&saved))),
             next_look: Instant::now() + Duration::from_secs(60),
+            last_answer: Arc::new(AtomicU64::new(saved.last_answer.unwrap_or(0))),
             later: saved.later,
-            last_check: saved.last_check,
         }
     }
 
@@ -233,9 +250,9 @@ impl Updater {
         });
     }
 
-    /// The last check, as Unix seconds.
+    /// The last check that got an answer, as Unix seconds.
     pub fn last_check(&self) -> Option<u64> {
-        self.last_check
+        Some(self.last_answer.load(Ordering::Relaxed)).filter(|&t| t > 0)
     }
 
     /// Called often; does real work only when a check is due.
@@ -251,13 +268,12 @@ impl Updater {
             match due(saved.last_check, now) {
                 // checked meanwhile by another window of this account
                 Ok(false) => {
-                    self.last_check = saved.last_check;
+                    self.last_answer.store(saved.last_answer.unwrap_or(0), Ordering::Relaxed);
                     return false;
                 }
                 Err(reset) => {
                     saved.last_check = Some(reset);
                     saved.save(path);
-                    self.last_check = Some(reset);
                     return false;
                 }
                 Ok(true) => {}
@@ -265,24 +281,22 @@ impl Updater {
             // Claim the day first. If that cannot be written, no request goes
             // out: one check a day must hold even when the disk is full.
             saved.last_check = Some(now);
-            let saved_ok = saved.save(path);
-            if saved_ok {
-                self.last_check = Some(now);
-            }
-            saved_ok
+            saved.save(path)
         });
         if !claimed {
             return;
         }
-        let (offer, ctx) = (self.offer.clone(), ctx.clone());
+        let (offer, last_answer, ctx) = (self.offer.clone(), self.last_answer.clone(), ctx.clone());
         let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             // a failed check is silent and waits for tomorrow
-            let Ok(answer) = check() else { return };
+            let Ok(answer) = check(fetch) else { return };
             with_state(|path| {
                 let mut saved = Saved::load(path);
                 saved.offer = answer.clone();
+                saved.last_answer = Some(now);
                 saved.save(path);
             });
+            last_answer.store(now, Ordering::Relaxed);
             *offer.lock() = answer;
             ctx.request_repaint();
         });
@@ -333,13 +347,24 @@ fn pre_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// The one request: `None` when whereti is current.
-fn check() -> Result<Option<Offer>, String> {
+/// The day's check: `None` when whereti is current. The second address is
+/// asked only when the first gave no usable answer.
+fn check(get: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Option<Offer>, String> {
+    let mut last = Err("no address".to_string());
+    for url in ENDPOINTS {
+        last = get(url).and_then(|body| parse_offer(&body));
+        if last.is_ok() {
+            break;
+        }
+    }
+    last
+}
+
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
     // "whereti": the request says nothing about this PC, not even the version
-    let (status, body) = whereti_net::http_get(ENDPOINT, "whereti", 64 * 1024, &mut |_, _| {})?;
-    match status {
-        200 => parse_offer(&body),
-        s => Err(format!("whereti.com answered {s}")),
+    match whereti_net::http_get(url, "whereti", 64 * 1024, &mut |_, _| {})? {
+        (200, body) => Ok(body),
+        (status, _) => Err(format!("{url} answered {status}")),
     }
 }
 
@@ -390,8 +415,13 @@ mod tests {
         let s = Saved {
             later: Some(("0.2.0".into(), 456)),
             last_check: Some(123),
+            last_answer: Some(100),
             offer: Some(Offer { version: "0.2.0".into(), notes: "Drives can be left out".into(), important: true }),
         };
+        assert!(s.save(&path));
+        assert_eq!(Saved::load(&path), s);
+        // checked, never answered: not taken for an answer when read again
+        let s = Saved { last_check: Some(123), ..Saved::default() };
         assert!(s.save(&path));
         assert_eq!(Saved::load(&path), s);
         let _ = std::fs::remove_file(&path);
@@ -407,6 +437,7 @@ mod tests {
         .unwrap();
         let s = Saved::load(&path);
         assert_eq!(s.last_check, Some(99));
+        assert_eq!(s.last_answer, Some(99));
         assert_eq!(s.offer, Some(Offer { version: "1.2.0".into(), notes: "a".into(), important: false }));
         let _ = std::fs::remove_file(&path);
     }
@@ -440,6 +471,28 @@ mod tests {
     }
 
     #[test]
+    fn github_is_asked_only_when_the_site_gives_no_answer() {
+        let new = br#"{"version":"99.0.0"}"#.to_vec();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let run = |site: Result<Vec<u8>, String>, github: Result<Vec<u8>, String>| {
+            asked.borrow_mut().clear();
+            let offer = check(|url| {
+                asked.borrow_mut().push(url.to_string());
+                if url.starts_with("https://whereti.com/") { site.clone() } else { github.clone() }
+            });
+            (offer.map(|o| o.map(|o| o.version)), asked.borrow().len())
+        };
+        let down = || Err("no answer".to_string());
+        // the site answers: GitHub is never asked, also when there is nothing new
+        assert_eq!(run(Ok(new.clone()), down()), (Ok(Some("99.0.0".into())), 1));
+        assert_eq!(run(Ok(br#"{"version":"0.0.1"}"#.to_vec()), Ok(new.clone())), (Ok(None), 1));
+        // it does not, or a hotel's sign-in page answers in its place
+        assert_eq!(run(down(), Ok(new.clone())), (Ok(Some("99.0.0".into())), 2));
+        assert_eq!(run(Ok(b"<html>".to_vec()), Ok(new)), (Ok(Some("99.0.0".into())), 2));
+        assert!(run(down(), down()).0.is_err());
+    }
+
+    #[test]
     fn the_line_shown_is_one_short_line_of_text() {
         assert_eq!(clean_notes("\n  first line  \nsecond"), "first line");
         assert_eq!(clean_notes("a\u{7}b\u{1b}[31mc"), "ab[31mc");
@@ -454,7 +507,7 @@ mod tests {
             offer: Arc::new(Mutex::new(Some(Offer { version: "99.0.0".into(), notes: String::new(), important: false }))),
             next_look: Instant::now(),
             later: None,
-            last_check: None,
+            last_answer: Arc::default(),
         };
         assert!(u.banner(true));
         assert!(!u.banner(false));
