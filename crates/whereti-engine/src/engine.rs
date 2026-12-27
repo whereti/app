@@ -1436,7 +1436,14 @@ impl Worker {
     fn scan(&mut self, d: &Drive) -> Result<VolumeScan, String> {
         let t = Instant::now();
         let shared = self.shared.clone();
-        let s = sync::scan_any(d, self.cfg.threads, &|| shared.drives.wanted(d))?;
+        // said once: such a drive is walked again and again
+        let known = self.walks.contains_key(&d.letter);
+        let mut walked = |why: &str| {
+            if !known {
+                shared.log.log(format!("{why}; its folders are walked instead"));
+            }
+        };
+        let s = sync::scan_any(d, self.cfg.threads, &|| shared.drives.wanted(d), &mut walked)?;
         if s.journal_id == WALKED {
             self.walks.insert(d.letter, (Instant::now(), t.elapsed(), walk::fingerprint(&s)));
         } else {

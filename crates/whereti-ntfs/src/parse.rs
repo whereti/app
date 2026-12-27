@@ -140,11 +140,12 @@ pub struct FileName {
 }
 
 /// Data from the non-resident unnamed `$DATA` attribute, used to locate `$MFT`.
+/// A long run list is cut in pieces, one per record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataRuns {
     pub runs: Vec<Run>,
-    /// Number of clusters the run list of this record should cover.
-    pub expected_clusters: u64,
+    /// The cluster of the file this piece starts at.
+    pub first_cluster: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,12 +160,15 @@ pub struct RecordInfo {
     pub names: Vec<FileName>,
     /// Logical size of the unnamed `$DATA` stream.
     pub data_size: Option<u64>,
-    pub data_runs: Option<DataRuns>,
+    /// Only when asked for (`want_runs`), as `attr_list_runs`.
+    pub data_runs: Vec<DataRuns>,
     pub has_attribute_list: bool,
     /// Extension records listed by a resident `$ATTRIBUTE_LIST`.
     pub ext_records: Vec<u64>,
     /// The attribute list is non-resident (not parsed): names may be missing.
     pub attr_list_nonresident: bool,
+    /// Where such a list is on the disk, and its size in bytes.
+    pub attr_list_runs: Option<(Vec<Run>, u64)>,
 }
 
 impl RecordInfo {
@@ -193,8 +197,8 @@ pub fn parse_record(index: u64, rec: &mut [u8], want_runs: bool) -> ParseOutcome
 
 /// Parses a record whose update-sequence fixups were already applied
 /// (some FSCTLs return records that way).
-pub fn parse_record_fixed(index: u64, rec: &mut [u8]) -> ParseOutcome {
-    parse_record_impl(index, rec, false, false)
+pub fn parse_record_fixed(index: u64, rec: &mut [u8], want_runs: bool) -> ParseOutcome {
+    parse_record_impl(index, rec, want_runs, false)
 }
 
 fn parse_record_impl(index: u64, rec: &mut [u8], want_runs: bool, fixup: bool) -> ParseOutcome {
@@ -223,7 +227,8 @@ fn parse_record_impl(index: u64, rec: &mut [u8], want_runs: bool, fixup: bool) -
     let base = base_ref & FRN_MASK;
     let mut info = RecordInfo {
         index,
-        base: if base == 0 { index } else { base },
+        // (the reference as a whole: $MFT's own extensions point to record 0)
+        base: if base_ref == 0 { index } else { base },
         seq,
         flags,
         ..Default::default()
@@ -267,18 +272,9 @@ fn parse_record_impl(index: u64, rec: &mut [u8], want_runs: bool, fixup: bool) -
                     if lowest_vcn == 0 {
                         info.data_size = u64_at(attr, 0x30);
                     }
-                    if want_runs && lowest_vcn == 0 {
-                        let highest_vcn = u64_at(attr, 0x18).unwrap_or(0);
-                        let runs = u16_at(attr, 0x20)
-                            .and_then(|off| attr.get(off as usize..))
-                            .and_then(decode_runlist);
-                        match runs {
-                            Some(runs) => {
-                                info.data_runs = Some(DataRuns {
-                                    runs,
-                                    expected_clusters: highest_vcn + 1,
-                                })
-                            }
+                    if want_runs {
+                        match runs_of(attr) {
+                            Some(runs) => info.data_runs.push(DataRuns { runs, first_cluster: lowest_vcn }),
                             None => return ParseOutcome::Corrupt,
                         }
                     }
@@ -288,7 +284,12 @@ fn parse_record_impl(index: u64, rec: &mut [u8], want_runs: bool, fixup: bool) -
                 info.has_attribute_list = true;
                 match resident_value(attr).filter(|_| !non_resident) {
                     Some(list) => collect_ext_records(list, index, &mut info.ext_records),
-                    None => info.attr_list_nonresident = true,
+                    None => {
+                        info.attr_list_nonresident = true;
+                        if want_runs {
+                            info.attr_list_runs = runs_of(attr).zip(u64_at(attr, 0x30));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -298,8 +299,13 @@ fn parse_record_impl(index: u64, rec: &mut [u8], want_runs: bool, fixup: bool) -
     ParseOutcome::Record(info)
 }
 
+/// The run list of a non-resident attribute.
+fn runs_of(attr: &[u8]) -> Option<Vec<Run>> {
+    u16_at(attr, 0x20).and_then(|off| attr.get(off as usize..)).and_then(decode_runlist)
+}
+
 /// Attribute-list entries: type (4), length (2), …, segment reference at 0x10.
-fn collect_ext_records(list: &[u8], index: u64, out: &mut Vec<u64>) {
+pub fn collect_ext_records(list: &[u8], index: u64, out: &mut Vec<u64>) {
     let mut pos = 0usize;
     while pos + 0x18 <= list.len() {
         let Some(len) = u16_at(list, pos + 4) else { break };
@@ -485,10 +491,26 @@ mod tests {
         let ParseOutcome::Record(info) = parse_record(0, &mut r, true) else {
             panic!("expected a record");
         };
-        let runs = info.data_runs.unwrap();
-        assert_eq!(runs.runs, vec![Run { lcn: Some(0x100), clusters: 16 }]);
-        assert_eq!(runs.expected_clusters, 16);
+        assert_eq!(info.data_runs, [DataRuns { runs: vec![Run { lcn: Some(0x100), clusters: 16 }], first_cluster: 0 }]);
         assert_eq!(info.data_size, Some(16 * 4096));
+    }
+
+    #[test]
+    fn a_later_piece_of_the_run_list_says_where_it_starts() {
+        let mut data = non_resident_data(&[0x21, 0x10, 0x00, 0x01, 0x00], 31, 0);
+        data[0x10..0x18].copy_from_slice(&16u64.to_le_bytes());
+        let mut r = build_record(RECORD_IN_USE, 1 << 48, &[data.clone()]);
+        let ParseOutcome::Record(info) = parse_record(15, &mut r, true) else { panic!("expected a record") };
+        assert_eq!((info.base, info.is_base()), (0, false), "it belongs to $MFT, record 0");
+        assert_eq!(info.data_runs, [DataRuns { runs: vec![Run { lcn: Some(0x100), clusters: 16 }], first_cluster: 16 }]);
+        assert_eq!(info.data_size, None, "only the first piece has the size");
+        // an attribute list on the disk: where, and how long
+        data[0..4].copy_from_slice(&ATTR_ATTRIBUTE_LIST.to_le_bytes());
+        data[0x30..0x38].copy_from_slice(&600u64.to_le_bytes());
+        let mut r = build_record(RECORD_IN_USE, 0, &[data]);
+        let ParseOutcome::Record(info) = parse_record(0, &mut r, true) else { panic!("expected a record") };
+        assert!(info.attr_list_nonresident);
+        assert_eq!(info.attr_list_runs, Some((vec![Run { lcn: Some(0x100), clusters: 16 }], 600)));
     }
 
     #[test]

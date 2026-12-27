@@ -187,14 +187,23 @@ fn journal_position(journal: Option<(u64, i64)>) -> (u64, i64) {
 
 /// Scans any drive: through the MFT when it is NTFS, else by walking its
 /// folders (crate::walk). An NTFS drive whose MFT cannot be read is walked too.
-/// Stopped as soon as `keep_going` says no (the drive was left out).
-pub fn scan_any(drive: &crate::walk::Drive, threads: usize, keep_going: &(dyn Fn() -> bool + Sync)) -> Result<VolumeScan, String> {
+/// Stopped as soon as `keep_going` says no (the drive was left out). `walked`
+/// is told why an NTFS drive had to be walked (slower, and followed only by
+/// walking it again now and then).
+pub fn scan_any(
+    drive: &crate::walk::Drive,
+    threads: usize,
+    keep_going: &(dyn Fn() -> bool + Sync),
+    walked: &mut dyn FnMut(&str),
+) -> Result<VolumeScan, String> {
     if drive.is_ntfs() {
         match scan_volume_until(drive.letter, threads, keep_going) {
             Ok(Some(scan)) => return Ok(scan),
             Ok(None) => {}
             Err(e) if e.starts_with("access denied") => return Err(e),
-            Err(_) => {} // e.g. a BitLocker or damaged volume: walk it instead
+            // e.g. a BitLocker or damaged volume: walk it instead
+            Err(e) if keep_going() => walked(&e),
+            Err(_) => {}
         }
     }
     if !keep_going() {

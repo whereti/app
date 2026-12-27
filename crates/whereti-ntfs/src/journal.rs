@@ -155,9 +155,9 @@ struct FileRecordInput {
 /// Reads the current base record `record`, including names and size stored in
 /// its extension records. `Ok(None)` if it is not in use.
 pub fn read_record(vol: &Volume, record: u64, buf: &mut Vec<u8>) -> io::Result<Option<RecordInfo>> {
-    let Some(mut info) = read_one(vol, record, buf)?.filter(RecordInfo::is_base) else { return Ok(None) };
+    let Some(mut info) = read_one(vol, record, buf, false)?.filter(RecordInfo::is_base) else { return Ok(None) };
     for ext in std::mem::take(&mut info.ext_records) {
-        match read_one(vol, ext, buf)? {
+        match read_one(vol, ext, buf, false)? {
             Some(e) if e.base == record => {
                 info.names.extend(e.names);
                 if info.data_size.is_none() {
@@ -174,8 +174,9 @@ pub fn read_record(vol: &Volume, record: u64, buf: &mut Vec<u8>) -> io::Result<O
     Ok(Some(info))
 }
 
-/// Reads one MFT record (base or extension) as stored now.
-fn read_one(vol: &Volume, record: u64, buf: &mut Vec<u8>) -> io::Result<Option<RecordInfo>> {
+/// Reads one MFT record (base or extension) as stored now. `want_runs`: also
+/// where its data is on the disk.
+pub(crate) fn read_one(vol: &Volume, record: u64, buf: &mut Vec<u8>, want_runs: bool) -> io::Result<Option<RecordInfo>> {
     let rs = vol.ntfs.bytes_per_file_record_segment as usize;
     if buf.len() < rs + 16 {
         buf.resize(rs + 16, 0);
@@ -194,10 +195,10 @@ fn read_one(vol: &Volume, record: u64, buf: &mut Vec<u8>) -> io::Result<Option<R
     let mut rec = buf[12..12 + len].to_vec();
     let mut copy = rec.clone();
     // The record may come with or without its update-sequence fixups applied.
-    Ok(match parse::parse_record(record, &mut rec, false) {
+    Ok(match parse::parse_record(record, &mut rec, want_runs) {
         ParseOutcome::Record(info) => Some(info),
         ParseOutcome::Unused => None,
-        ParseOutcome::Corrupt => match parse::parse_record_fixed(record, &mut copy) {
+        ParseOutcome::Corrupt => match parse::parse_record_fixed(record, &mut copy, want_runs) {
             ParseOutcome::Record(info) => Some(info),
             ParseOutcome::Unused => None,
             ParseOutcome::Corrupt => return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt MFT record")),

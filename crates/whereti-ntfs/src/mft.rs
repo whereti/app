@@ -11,6 +11,7 @@ use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::journal;
 use crate::parse::{self, FileName, ParseOutcome, RecordInfo, Run, FRN_MASK, NS_DOS};
 use crate::volume::{AlignedBuf, Volume};
 
@@ -126,25 +127,19 @@ pub fn scan_until(vol: &Volume, threads: usize, keep_going: &(dyn Fn() -> bool +
     let ParseOutcome::Record(mft) = parse::parse_record(0, &mut rec0, true) else {
         return Err(invalid("cannot parse $MFT record 0"));
     };
-    let Some(data) = mft.data_runs else {
-        return Err(invalid("$MFT has no data run list"));
-    };
     let mft_size = mft.data_size.unwrap_or(0).min(vol.ntfs.mft_valid_data_length as u64);
-    let covered: u64 = data.runs.iter().map(|r| r.clusters).sum::<u64>() * cs;
-    if covered < mft_size {
-        // The run list continues in extension records ($ATTRIBUTE_LIST).
-        // Rare (extremely fragmented MFT); the caller falls back to ENUM_USN_DATA.
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "$MFT run list spans multiple records (not supported yet)",
-        ));
-    }
+    let runs = mft_runs(
+        &mft,
+        mft_size.div_ceil(cs),
+        |runs, len| read_runs(vol, runs, len),
+        |record| journal::read_one(vol, record, &mut Vec::new(), true),
+    )?;
     let total_records = mft_size / rs as u64;
 
     let mut stats = MftStats {
         record_size: rs as u32,
         total_records,
-        mft_fragments: data.runs.len(),
+        mft_fragments: runs.len(),
         threads,
         ..Default::default()
     };
@@ -168,7 +163,7 @@ pub fn scan_until(vol: &Volume, threads: usize, keep_going: &(dyn Fn() -> bool +
         drop(rx);
 
         let started = Instant::now();
-        let read = read_mft(vol, &data.runs, mft_size, chunk_bytes, &tx, keep_going);
+        let read = read_mft(vol, &runs, mft_size, chunk_bytes, &tx, keep_going);
         drop(tx);
         stats.read_time = started.elapsed();
 
@@ -294,6 +289,71 @@ fn merge_extensions(out: &mut MftScan, extensions: Vec<RecordInfo>, nameless: &[
         }
     }
     (orphans.len() - named_orphans.len()) as u64
+}
+
+/// Where the `clusters` clusters of $MFT are. On an old, heavily used drive
+/// the MFT is in so many pieces that their list does not fit in its own
+/// record: it goes on in others, named by an attribute list (itself in the
+/// record, or read from the disk with `read_list`).
+fn mft_runs(
+    mft: &RecordInfo,
+    clusters: u64,
+    read_list: impl FnOnce(&[Run], u64) -> io::Result<Vec<u8>>,
+    mut read_record: impl FnMut(u64) -> io::Result<Option<RecordInfo>>,
+) -> io::Result<Vec<Run>> {
+    let mut pieces = mft.data_runs.clone();
+    let sum = |runs: &[Run]| runs.iter().map(|r| r.clusters).sum::<u64>();
+    if pieces.iter().map(|p| sum(&p.runs)).sum::<u64>() < clusters {
+        let mut others = mft.ext_records.clone();
+        if let Some((runs, len)) = &mft.attr_list_runs {
+            parse::collect_ext_records(&read_list(runs, *len)?, 0, &mut others);
+        }
+        for record in others {
+            match read_record(record)? {
+                Some(r) if r.base == 0 => pieces.extend(r.data_runs),
+                _ => return Err(invalid("a record of $MFT is not its own")),
+            }
+        }
+    }
+    pieces.sort_by_key(|p| p.first_cluster);
+    let mut all: Vec<Run> = Vec::new();
+    let mut at = 0u64;
+    for p in pieces {
+        // each piece starts where the one before it ends
+        if p.first_cluster != at {
+            return Err(invalid("$MFT's run list has a gap"));
+        }
+        at += sum(&p.runs);
+        all.extend(p.runs);
+    }
+    if at < clusters || all.is_empty() {
+        return Err(invalid("$MFT's run list is not whole"));
+    }
+    Ok(all)
+}
+
+/// The first `len` bytes of a small non-resident attribute.
+fn read_runs(vol: &Volume, runs: &[Run], len: u64) -> io::Result<Vec<u8>> {
+    /// NTFS keeps attribute lists within 256 KB.
+    const MAX: u64 = 1 << 20;
+    if len > MAX {
+        return Err(invalid("$MFT's attribute list is too long"));
+    }
+    let cs = vol.ntfs.bytes_per_cluster as u64;
+    let ss = vol.ntfs.bytes_per_sector as usize;
+    let mut out = Vec::new();
+    for run in runs {
+        let left = len - out.len() as u64;
+        if left == 0 {
+            break;
+        }
+        let take = left.min(run.clusters.saturating_mul(cs)) as usize;
+        let Some(lcn) = run.lcn else { return Err(invalid("$MFT's attribute list has a hole")) };
+        let mut buf = AlignedBuf::new(round_up(take, ss), ss.max(4096));
+        vol.read_exact_at(lcn as u64 * cs, buf.as_mut_slice())?;
+        out.extend_from_slice(&buf.as_mut_slice()[..take]);
+    }
+    Ok(out)
 }
 
 /// Streams the MFT as fixed-size chunks of whole records. Returns bytes read.
@@ -429,10 +489,51 @@ fn invalid(msg: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::NS_WIN32;
+    use crate::parse::{DataRuns, NS_WIN32};
 
     fn name(parent: u64, ns: u8, s: &str) -> FileName {
         FileName { parent_ref: (1 << 48) | parent, namespace: ns, name: s.into() }
+    }
+
+    #[test]
+    fn the_run_list_of_a_scattered_mft_is_put_together() {
+        let run = |lcn, clusters| Run { lcn: Some(lcn), clusters };
+        let piece = |first_cluster, runs: &[Run]| DataRuns { runs: runs.to_vec(), first_cluster };
+        let ext = |record, p: DataRuns| RecordInfo { index: record, base: 0, data_runs: vec![p], ..Default::default() };
+        let no_list = |_: &[Run], _| -> io::Result<Vec<u8>> { panic!("no list on the disk") };
+        // whole in its own record: nothing else is read
+        let mut mft = RecordInfo { data_runs: vec![piece(0, &[run(10, 4), run(90, 4)])], ..Default::default() };
+        let none = |_| -> io::Result<Option<RecordInfo>> { panic!("no other record") };
+        assert_eq!(mft_runs(&mft, 8, no_list, none).unwrap(), [run(10, 4), run(90, 4)]);
+        // it goes on in two others, listed in any order
+        mft.ext_records = vec![31, 30];
+        let read = |record| {
+            Ok(Some(match record {
+                30 => ext(30, piece(8, &[run(200, 2)])),
+                31 => ext(31, piece(10, &[run(300, 6)])),
+                _ => panic!("record {record}"),
+            }))
+        };
+        assert_eq!(mft_runs(&mft, 16, no_list, read).unwrap(), [run(10, 4), run(90, 4), run(200, 2), run(300, 6)]);
+        // the list itself on the disk
+        mft.ext_records.clear();
+        mft.attr_list_runs = Some((vec![run(77, 1)], 0x40));
+        let list = |runs: &[Run], len: u64| {
+            assert_eq!((runs, len), (&[run(77, 1)][..], 0x40));
+            let mut bytes = vec![0u8; 0x40];
+            for (i, record) in [30u8, 31].into_iter().enumerate() {
+                bytes[i * 0x20] = 0x80;
+                bytes[i * 0x20 + 4] = 0x20;
+                bytes[i * 0x20 + 0x10] = record;
+            }
+            Ok(bytes)
+        };
+        assert_eq!(mft_runs(&mft, 16, list, read).unwrap().len(), 4);
+        // a piece missing is said, never read past
+        mft.attr_list_runs = None;
+        assert!(mft_runs(&mft, 16, no_list, read).is_err());
+        mft.ext_records = vec![31];
+        assert!(mft_runs(&mft, 14, no_list, read).is_err());
     }
 
     #[test]
