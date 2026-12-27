@@ -61,6 +61,8 @@ if ($Release) {
     if (-not (Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $thumbprint })) {
         throw "The Authenticode certificate $thumbprint is not known to this machine. Plug the token in once with proCertum CardManager closed so Windows registers it."
     }
+    # A vulnerability made public since the last push must not go out signed.
+    Invoke-Native "the dependency check (cargo deny check)" { cargo deny check }
 }
 
 # Paths of the PC that builds (the user folder with cargo's sources, the

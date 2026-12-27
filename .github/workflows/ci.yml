@@ -7,6 +7,9 @@ name: CI
 on:
   push:
   pull_request:
+  # every Monday: vulnerabilities are made public between pushes too
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -16,6 +19,8 @@ env:
 
 jobs:
   test:
+    # the weekly run is for the dependencies only
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
