@@ -99,6 +99,7 @@ enum Matcher {
     Folders,
     Files,
     Mine,
+    Connected,
     Never,
     All(Vec<Matcher>),
 }
@@ -467,6 +468,7 @@ impl NameIndex {
             Term::Modified { min, max } => Matcher::Modified(*min, *max),
             Term::FoldersOnly => Matcher::Folders,
             Term::Mine => Matcher::Mine,
+            Term::Connected => Matcher::Connected,
             Term::FilesOnly | Term::Dupe => Matcher::Files,
             // Answered by the content index, never by names.
             Term::Content(_) | Term::Place(_) | Term::Prop(_) => Matcher::Never,
@@ -500,6 +502,7 @@ impl NameIndex {
             Matcher::Folders => self.is_dir(i),
             Matcher::Files => !self.is_dir(i),
             Matcher::Mine => self.flags[iu] & (FLAG_NOISE | FLAG_HIDDEN | FLAG_SYSTEM) == 0,
+            Matcher::Connected => !self.is_away(i),
             Matcher::Never => false,
             Matcher::All(ms) => ms.iter().all(|m| self.matches(m, i, s)),
         }

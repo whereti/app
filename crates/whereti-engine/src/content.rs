@@ -360,7 +360,7 @@ impl Content {
             .chain(self.pictures.read().iter())
             .map(|f| format!("{}\\", fold(f.trim_end_matches('\\'))))
             .collect();
-        let letter = idx.volumes()[vol].letter();
+        let letter = idx.volume_id(vol);
         let known = self.known_keys.read();
         let locked = self.locked.lock();
         let now = system::date_ctx().now;
@@ -649,7 +649,7 @@ impl Content {
                 .iter()
                 .filter_map(|(k, _)| {
                     let (letter, record) = split_key(*k);
-                    idx.volume_index(letter).and_then(|v| idx.live_entry_of(v, record))
+                    idx.volume_by_id(letter).and_then(|v| idx.live_entry_of(v, record))
                 })
                 .collect();
             let kept: HashSet<u32> =
@@ -1024,18 +1024,31 @@ impl Content {
         let folders = self.folders();
         let pictures = picture_folders();
         *self.pictures.write() = pictures.clone();
-        let wanted = {
+        // `away`: the drives not connected now. What was read from their
+        // files stays, for when they are back.
+        let (wanted, away, away_media) = {
             let guard = shared.index.read();
             let Some(idx) = guard.as_ref() else { return Ok(()) };
-            files_in(idx, &folders, &pictures)
+            let away: HashSet<char> = (0..idx.volumes().len())
+                .filter(|&v| whereti_query::is_away(idx.volumes()[v].letter()))
+                .map(|v| idx.volume_id(v))
+                .collect();
+            let media: Vec<u64> = if away.is_empty() { Vec::new() } else { media_of(idx, known.keys().chain(forgotten.keys()), &away) };
+            (files_in(idx, &folders, &pictures), away, media)
         };
+        let kept = |k: u64| wanted.contains_key(&k) || away.contains(&split_key(k).0);
         // photos, pictures, music and videos: not counted as documents
-        *self.not_documents.lock() = wanted.values().filter(|c| c.media_only || c.photo_only || is_picture(&c.path)).map(|c| c.key).collect();
+        *self.not_documents.lock() = wanted
+            .values()
+            .filter(|c| c.media_only || c.photo_only || is_picture(&c.path))
+            .map(|c| c.key)
+            .chain(away_media)
+            .collect();
         self.locked.lock().retain(|k, _| wanted.contains_key(k));
         self.failed_once.lock().retain(|k, _| wanted.contains_key(k));
         let crashed = {
             let mut crashed = self.crashed.lock();
-            if crashed.tidy(&wanted, known) {
+            if crashed.tidy(&wanted, known, &|k| away.contains(&split_key(k).0)) {
                 crashed.save(&self.dir.join("crash.txt"));
             }
             crashed.clone()
@@ -1073,16 +1086,16 @@ impl Content {
             let redo: HashSet<u64> = redo.into_iter().collect();
             forget(known, forgotten, |k, _| redo.contains(&k));
         }
-        let removed = gone_keys(known, forgotten, &|k| wanted.contains_key(&k));
+        let removed = gone_keys(known, forgotten, &kept);
         for k in &removed {
             index.remove(*k).map_err(|e| e.to_string())?;
             known.remove(k);
             forgotten.remove(k);
         }
         // properties and vectors of files gone (or of files never recorded)
-        self.props.lock().retain(|k| wanted.contains_key(&k));
-        self.vectors.lock().retain(|k| wanted.contains_key(&k));
-        self.meaning_text.lock().retain(|k, _| wanted.contains_key(k));
+        self.props.lock().retain(kept);
+        self.vectors.lock().retain(kept);
+        self.meaning_text.lock().retain(|&k, _| kept(k));
         // search by meaning turned on: the documents already indexed, again
         // for it; not while the model fails (they would be read for nothing)
         let mut meaning_now = self.meaning_usable();
@@ -1506,7 +1519,7 @@ impl Content {
             let mut text_score: HashMap<u32, f32> = HashMap::new();
             for (k, score) in hits.keys.iter().skip(looked) {
                 let (letter, record) = split_key(*k);
-                if let Some(e) = idx.volume_index(letter).and_then(|v| idx.live_entry_of(v, record)) {
+                if let Some(e) = idx.volume_by_id(letter).and_then(|v| idx.live_entry_of(v, record)) {
                     if seen.insert(e) {
                         entries.push(e);
                         text_score.insert(e, *score);
@@ -1752,7 +1765,7 @@ impl Content {
                 .iter()
                 .filter_map(|c| {
                     let (letter, record) = split_key(c.key);
-                    idx.volume_index(letter).and_then(|v| idx.live_entry_of(v, record))
+                    idx.volume_by_id(letter).and_then(|v| idx.live_entry_of(v, record))
                 })
                 .collect();
             let keep: HashSet<String> = idx.filter(&filters, &entries).into_iter().map(|e| idx.full_path(e)).collect();
@@ -1842,7 +1855,7 @@ impl Content {
         keys.into_iter()
             .filter_map(|k| {
                 let (letter, record) = split_key(k);
-                idx.volume_index(letter).and_then(|v| idx.live_entry_of(v, record))
+                idx.volume_by_id(letter).and_then(|v| idx.live_entry_of(v, record))
             })
             .collect()
     }
@@ -2037,12 +2050,13 @@ impl Crashed {
     /// At each round: a line of an older crash.txt takes the size and date
     /// the content index recorded for that file when it skipped it; a file
     /// gone or changed since is no longer blamed. True when something changed.
-    fn tidy(&mut self, wanted: &HashMap<u64, Candidate>, known: &HashMap<u64, Indexed>) -> bool {
+    /// `away`: files on drives not connected now, left as they are.
+    fn tidy(&mut self, wanted: &HashMap<u64, Candidate>, known: &HashMap<u64, Indexed>, away: &dyn Fn(u64) -> bool) -> bool {
         let before = self.clone();
         for (k, c) in self.0.iter_mut().filter(|(_, c)| c.stamp.is_none()) {
             c.stamp = known.get(k).filter(|i| i.status == Status::Failed).map(|i| (i.size, i.modified));
         }
-        self.0.retain(|k, c| c.stamp.is_some_and(|s| wanted.get(k).is_some_and(|w| (w.size, w.modified) == s)));
+        self.0.retain(|k, c| away(*k) || c.stamp.is_some_and(|s| wanted.get(k).is_some_and(|w| (w.size, w.modified) == s)));
         *self != before
     }
 }
@@ -2090,10 +2104,28 @@ fn place_text(path: &Path, ext: &str) -> Option<String> {
     Some(format!("{}\n{}", place.label(), place.search_text()))
 }
 
+/// Of the files read before (`keys`) on the drives `away`, those that are
+/// not documents: pictures, music and videos.
+fn media_of<'a>(idx: &NameIndex, keys: impl Iterator<Item = &'a u64>, away: &HashSet<char>) -> Vec<u64> {
+    let media = |name: &str| {
+        let ext = ext_of(name);
+        is_picture(name)
+            || whereti_query::kinds::AUDIO_TAGGED.contains(&ext.as_str())
+            || whereti_query::kinds::VIDEO_TAGGED.contains(&ext.as_str())
+    };
+    keys.copied()
+        .filter(|&k| {
+            let (id, record) = split_key(k);
+            away.contains(&id)
+                && idx.volume_by_id(id).and_then(|v| idx.live_entry_of(v, record)).is_some_and(|e| media(idx.name(e)))
+        })
+        .collect()
+}
+
 /// The files to index, by key: documents everywhere, and text/code inside
 /// the content folders (all outside cloud-only, hidden, system and noise).
 fn files_in(idx: &NameIndex, folders: &[String], pictures: &[String]) -> HashMap<u64, Candidate> {
-    let file = || Clause { negated: false, any_of: vec![Term::FilesOnly] };
+    let file = || Clause { negated: false, any_of: vec![Term::All(vec![Term::FilesOnly, Term::Connected])] };
     let documents = Query {
         clauses: vec![
             file(),
@@ -2134,7 +2166,7 @@ fn files_in(idx: &NameIndex, folders: &[String], pictures: &[String]) -> HashMap
     let mut out = HashMap::with_capacity(entries.len());
     for (e, r) in entries.into_iter().zip(records) {
         let Some(record) = r else { continue };
-        let k = key(idx.volume_of(e).letter(), record);
+        let k = key(idx.id_of(e), record);
         out.entry(k).or_insert_with(|| Candidate {
             key: k,
             path: idx.full_path(e),
@@ -2177,7 +2209,7 @@ fn files_in(idx: &NameIndex, folders: &[String], pictures: &[String]) -> HashMap
         let records = idx.records_of(&entries);
         for (e, r) in entries.into_iter().zip(records) {
             let Some(record) = r else { continue };
-            let k = key(idx.volume_of(e).letter(), record);
+            let k = key(idx.id_of(e), record);
             // a photo in a content folder is read in full (its text too)
             out.entry(k).or_insert_with(|| Candidate {
                 key: k,
@@ -2200,7 +2232,7 @@ fn files_in(idx: &NameIndex, folders: &[String], pictures: &[String]) -> HashMap
         let records = idx.records_of(&entries);
         for (e, r) in entries.into_iter().zip(records) {
             let Some(record) = r else { continue };
-            let k = key(idx.volume_of(e).letter(), record);
+            let k = key(idx.id_of(e), record);
             out.entry(k).or_insert_with(|| Candidate {
                 key: k,
                 path: idx.full_path(e),
@@ -2242,7 +2274,7 @@ fn files_in(idx: &NameIndex, folders: &[String], pictures: &[String]) -> HashMap
         let records = idx.records_of(&entries);
         for (e, r) in entries.into_iter().zip(records) {
             let Some(record) = r else { continue };
-            let k = key(idx.volume_of(e).letter(), record);
+            let k = key(idx.id_of(e), record);
             out.entry(k).or_insert_with(|| Candidate {
                 key: k,
                 path: idx.full_path(e),
@@ -2308,7 +2340,7 @@ fn photo_keys(idx: &NameIndex) -> HashSet<u64> {
     entries
         .into_iter()
         .zip(records)
-        .filter_map(|(e, r)| Some(key(idx.volume_of(e).letter(), r?)))
+        .filter_map(|(e, r)| Some(key(idx.id_of(e), r?)))
         .collect()
 }
 
@@ -2944,6 +2976,44 @@ mod tests {
     }
 
     #[test]
+    fn documents_on_an_unplugged_drive_stay_and_are_shown_on_request() {
+        use crate::engine::AwayCaller;
+        let mut idx = docs_index(&["contract.pdf".to_string(), "photo.jpg".to_string()]);
+        // indexed as E:, since it was E: when first seen
+        idx.set_ids(vec!['E']);
+        let dir = std::env::temp_dir().join(format!("whereti-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let content = Content::open(&dir, &|_| {});
+        let index = content.index().unwrap();
+        for record in [100, 101] {
+            index.put(key('E', record), Indexed { size: 100, modified: 1, status: Status::Ok }, "chirie iulie").unwrap();
+        }
+        index.commit().unwrap();
+        assert_eq!(files_in(&idx, &[], &[]).len(), 1, "the PDF (the photo is an icon's size)");
+        // unplugged
+        idx.set_letter(0, '\u{E003}');
+        assert!(files_in(&idx, &[], &[]).is_empty(), "nothing to read there now");
+        let known = [key('E', 100), key('E', 101), key('C', 101)];
+        assert_eq!(media_of(&idx, known.iter(), &HashSet::from(['E'])), [key('E', 101)]);
+        let ctx = DateCtx { now: 0, tz_offset: 0 };
+        let find = |idx: &NameIndex, caller: &AwayCaller| {
+            let query = caller.query(idx, parse("chirie", &ctx));
+            let reply = content.search(idx, &query, 50, &[], Arc::new(Vec::new()), caller);
+            reply.rows.into_iter().map(|r| r.path).collect::<Vec<_>>()
+        };
+        let mut shown = find(&idx, &AwayCaller::new(&whereti_ipc::Trusted, true));
+        shown.sort();
+        assert_eq!(shown, ["\u{E003}:\\docs\\contract.pdf", "\u{E003}:\\docs\\photo.jpg"]);
+        assert!(find(&idx, &AwayCaller::new(&whereti_ipc::Trusted, false)).is_empty(), "turned off in Settings");
+        assert!(find(&idx, &AwayCaller::new(&NotSecrets, true)).is_empty(), "not for a standard account");
+        // back, as F: this time: the same documents
+        idx.set_letter(0, 'F');
+        assert_eq!(find(&idx, &AwayCaller::new(&whereti_ipc::Trusted, false)).len(), 2);
+        drop(content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn filters_find_what_ranks_below_the_first_hits() {
         // 600 short notes rank above 3 long PDFs for "alfa": ext:pdf must still find the PDFs
         let mut names: Vec<String> = (0..600).map(|i| format!("note{i}.txt")).collect();
@@ -3082,8 +3152,8 @@ mod tests {
         // gone or changed: no longer blamed at all
         let mut c = twice.clone();
         let wanted: HashMap<u64, Candidate> = [(42, candidate(42, 1000, 77))].into();
-        assert!(!c.tidy(&wanted, &HashMap::new()));
-        assert!(c.tidy(&[(42, candidate(42, 2000, 90))].into(), &HashMap::new()));
+        assert!(!c.tidy(&wanted, &HashMap::new(), &|_| false));
+        assert!(c.tidy(&[(42, candidate(42, 2000, 90))].into(), &HashMap::new(), &|_| false));
         assert!(c.0.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3100,7 +3170,7 @@ mod tests {
         // index does not know (another file has its record now)
         let known: HashMap<u64, Indexed> = [(42, Indexed { size: 1000, modified: 77, status: Status::Failed })].into();
         let wanted: HashMap<u64, Candidate> = [(42, candidate(42, 1000, 77)), (43, candidate(43, 5, 5))].into();
-        assert!(c.tidy(&wanted, &known));
+        assert!(c.tidy(&wanted, &known, &|_| false));
         assert!(c.skips(&candidate(42, 1000, 77)) && !c.skips(&candidate(42, 1001, 77)));
         assert!(!c.skips(&candidate(43, 5, 5)));
         // saved and read back the same

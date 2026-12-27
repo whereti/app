@@ -127,7 +127,7 @@ impl FileIcons {
         // a program's own icon is read from the file: not from a share, where
         // a NAS asleep would hold the window for its timeout, nor for a
         // shortcut to a share (Windows reads its icon from the target)
-        let own_icon = !is_dir && has_own_icon(path) && !crate::win::is_network_path(path) && !link_to_network(path);
+        let own_icon = !is_dir && has_own_icon(path) && !crate::away::is_away_path(path) && !crate::win::is_network_path(path) && !link_to_network(path);
         let (name, attrs, flags) = if is_dir {
             (HSTRING::from("folder"), FILE_ATTRIBUTE_DIRECTORY, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)
         } else if own_icon {
@@ -189,7 +189,7 @@ fn cache_key(path: &str, is_dir: bool) -> String {
     if is_dir {
         return "<folder>".into();
     }
-    if has_own_icon(path) {
+    if has_own_icon(path) && !crate::away::is_away_path(path) {
         return path.to_lowercase();
     }
     path.rsplit_once('.').map(|(_, e)| format!(".{}", e.to_ascii_lowercase())).filter(|e| !e.contains('\\')).unwrap_or_default()

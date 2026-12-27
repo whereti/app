@@ -599,6 +599,11 @@ impl NameIndex {
         idx
     }
 
+    /// These volumes as scans, to build another index with them.
+    pub fn volume_scans(&self, letters: &[char]) -> Vec<VolumeScan> {
+        self.to_scans().into_iter().filter(|s| letters.contains(&s.letter)).collect()
+    }
+
     /// Converts the live entries back into per-volume scans.
     fn to_scans(&self) -> Vec<VolumeScan> {
         let mut rec_of = vec![u64::MAX; self.len()];

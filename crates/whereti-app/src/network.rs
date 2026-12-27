@@ -388,7 +388,7 @@ fn matches(e: &Entry, t: &Term) -> bool {
         Term::Modified { min, max } => (*min..=*max).contains(&e.modified),
         Term::FoldersOnly => e.is_dir,
         Term::FilesOnly => !e.is_dir,
-        Term::Mine => true,
+        Term::Mine | Term::Connected => true,
         Term::Content(_) | Term::Place(_) | Term::Prop(_) | Term::Dupe => false,
         Term::All(ts) => ts.iter().all(|t| matches(e, t)),
     }

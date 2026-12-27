@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod away;
 mod file_icons;
 mod history;
 mod i18n;

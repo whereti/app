@@ -434,7 +434,7 @@ impl WheretiApp {
         let content = !recent && !dupes && !highlight_needles(&self.query).is_empty();
         self.content_pending = content;
         let meaning = content && self.status.as_ref().is_some_and(|s| s.content.meaning == "on");
-        self.searcher.search(Job { generation: self.generation, query, sort, limit: RESULT_LIMIT, content, recent, meaning });
+        self.searcher.search(Job { generation: self.generation, query, sort, limit: RESULT_LIMIT, content, recent, meaning, away: self.settings.away_files });
     }
 
     pub(crate) fn flash(&mut self, msg: impl Into<String>) {
@@ -756,6 +756,7 @@ impl WheretiApp {
                         }
                         let _ = t.icon.set_tooltip(Some(tip));
                     }
+                    crate::away::set_drives(&s.drives);
                     self.status = Some(s);
                 }
                 Update::Config(c) => self.settings.on_config(c),
@@ -800,6 +801,10 @@ impl WheretiApp {
     fn open_selected(&mut self, ctx: &egui::Context, reveal: bool) {
         let Some(row) = self.rows.get(self.selected) else { return };
         let path = row.path.clone();
+        if crate::away::is_away_path(&path) {
+            self.flash(crate::away::connect_first(&path));
+            return;
+        }
         let launch = self.is_launch(self.selected);
         // called from an Open/Save window: Enter takes that window to the folder
         if !launch && !reveal && self.file_dialog.is_some() {
@@ -1042,7 +1047,7 @@ impl WheretiApp {
         }
         if copy && current && !self.is_launch(self.selected) {
             if let Some(row) = self.rows.get(self.selected) {
-                ctx.copy_text(row.path.clone());
+                ctx.copy_text(crate::away::with_letter(&row.path).into_owned());
                 self.flash(tr("Path copied"));
             }
         }
@@ -1091,6 +1096,10 @@ impl WheretiApp {
             )
         });
         let path = self.rows[self.selected].path.clone();
+        if (copy || rename || delete) && crate::away::is_away_path(&path) {
+            self.flash(crate::away::connect_first(&path));
+            return;
+        }
         if copy || rename || delete {
             self.remember_search();
         }
@@ -1875,6 +1884,7 @@ impl WheretiApp {
                 // name, then folder: what a screen reader says for the row
                 resp.widget_info(|| {
                     let (folder, name) = row.path.rsplit_once('\\').unwrap_or(("", row.path.as_str()));
+                    let folder = crate::away::shown_folder(folder);
                     egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, i == selected, format!("{name}, {folder}"))
                 });
                 let icon = file_icons.get(ui.ctx(), &row.path, row.is_dir);
@@ -1885,7 +1895,8 @@ impl WheretiApp {
                     paint_content_row(ui, p, rect, row, icon.as_ref(), &line, others, i == selected, hovered, tz, now, &needles);
                     if hovered && !others.is_empty() {
                         // where the other copies are
-                        let folders: Vec<&str> = others.iter().map(|o| o.rsplit_once('\\').map_or(o.as_str(), |x| x.0)).collect();
+                        let folders: Vec<_> =
+                            others.iter().map(|o| crate::away::shown_folder(o.rsplit_once('\\').map_or(o.as_str(), |x| x.0))).collect();
                         let text = format!("{}\n{}", tr("The same file is also in:"), folders.join("\n"));
                         egui::Tooltip::for_widget(&resp).show(|ui| {
                             ui.label(text);
@@ -1929,6 +1940,11 @@ impl WheretiApp {
         if let (Some(i), Some(hwnd)) = (dragged, self.hwnd) {
             self.selected = i;
             let path = self.rows[i].path.clone();
+            if crate::away::is_away_path(&path) {
+                self.flash(crate::away::connect_first(&path));
+                ctx.stop_dragging();
+                return;
+            }
             self.remember_search();
             shell::trace(format!("drag start: {path}"));
             let result = crate::win::drag_file(hwnd, &path);
@@ -1950,6 +1966,10 @@ impl WheretiApp {
     /// at the mouse.
     fn explorer_menu(&mut self, i: usize, at: Option<(i32, i32)>) {
         let (Some(hwnd), Some(path)) = (self.hwnd, self.rows.get(i).map(|r| r.path.clone())) else { return };
+        if crate::away::is_away_path(&path) {
+            self.flash(crate::away::connect_first(&path));
+            return;
+        }
         match crate::win::context_menu(hwnd, &path, at) {
             // it may have deleted or moved the file (a NAS is not asked: it
             // can take long to answer)
@@ -2145,7 +2165,7 @@ impl WheretiApp {
                     job.wrap = egui::text::TextWrapping::truncate_at_width(name_rect.width());
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
                     painter.galley(Pos2::new(name_rect.left(), name_rect.center().y - galley.size().y / 2.0), galley, p.text2);
-                    let resp = resp.on_hover_text(row.path.as_str());
+                    let resp = resp.on_hover_text(crate::away::with_letter(&row.path));
                     if resp.drag_started() {
                         dragged = Some(i);
                     } else if resp.secondary_clicked() {
@@ -2687,9 +2707,14 @@ impl eframe::App for WheretiApp {
     }
 }
 
+/// "Backup (E:)", or "E:" for a drive without a name.
+pub(crate) fn drive_label(d: &whereti_ipc::DriveEntry) -> String {
+    if d.label.is_empty() { format!("{}:", d.letter) } else { format!("{} ({}:)", d.label, d.letter) }
+}
+
 /// "Backup (E:) · 14 TB", or "E: · 14 TB" for a drive without a name.
 pub(crate) fn drive_name(d: &whereti_ipc::DriveEntry) -> String {
-    let name = if d.label.is_empty() { format!("{}:", d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
+    let name = drive_label(d);
     if d.size > 0 {
         format!("{name} · {}", crate::shell::size(d.size))
     } else {
@@ -3281,11 +3306,15 @@ fn paint_row(
         Some(i) if i + 1 < row.path.len() => (&row.path[..i], &row.path[i + 1..]),
         _ => ("", row.path.as_str()),
     };
+    // on a drive that is not connected: grey, and it says so
+    let away = crate::away::is_away_path(&row.path);
+    let folder = crate::away::shown_folder(folder);
+    let (name_color, tint) = if away { (p.text3, Color32::from_white_alpha(110)) } else { (p.text, Color32::WHITE) };
     let tile = Rect::from_center_size(Pos2::new(inner.left() + 26.0, inner.center().y), Vec2::splat(32.0));
     match icon {
         Some(t) => {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            painter.image(t.id(), tile, uv, Color32::WHITE);
+            painter.image(t.id(), tile, uv, tint);
         }
         None => paint_tile(&painter, p, tile.shrink(1.0), row.is_dir, name),
     }
@@ -3293,10 +3322,10 @@ fn paint_row(
     let right_w = 210.0;
     let text_left = tile.right() + 14.0;
     let text_w = (inner.right() - right_w - text_left).max(80.0);
-    let name_job = highlighted(name, needles, FontId::new(14.5, medium()), p.text, p.accent, text_w);
+    let name_job = highlighted(name, needles, FontId::new(14.5, medium()), name_color, p.accent, text_w);
     let name_g = ui.fonts_mut(|f| f.layout_job(name_job));
-    painter.galley(Pos2::new(text_left, inner.top() + 7.0), name_g, p.text);
-    let folder_text = middle_elide(ui, folder, FontId::proportional(12.0), text_w);
+    painter.galley(Pos2::new(text_left, inner.top() + 7.0), name_g, name_color);
+    let folder_text = middle_elide(ui, &folder, FontId::proportional(12.0), text_w);
     painter.text(Pos2::new(text_left, inner.top() + 28.0), Align2::LEFT_TOP, folder_text, FontId::proportional(12.0), p.text3);
 
     let size = if row.is_dir { String::new() } else { shell::size(row.size) };
@@ -3337,19 +3366,23 @@ fn paint_content_row(
         Some(i) if i + 1 < row.path.len() => (&row.path[..i], &row.path[i + 1..]),
         _ => ("", row.path.as_str()),
     };
+    // on a drive that is not connected: grey, and it says so
+    let away = crate::away::is_away_path(&row.path);
+    let folder = crate::away::shown_folder(folder);
+    let (name_color, tint) = if away { (p.text3, Color32::from_white_alpha(110)) } else { (p.text, Color32::WHITE) };
     let tile = Rect::from_center_size(Pos2::new(inner.left() + 26.0, inner.top() + 26.0), Vec2::splat(32.0));
     match icon {
         Some(t) => {
-            painter.image(t.id(), tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            painter.image(t.id(), tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
         }
         None => paint_tile(&painter, p, tile.shrink(1.0), row.is_dir, name),
     }
     let right_w = 210.0;
     let text_left = tile.right() + 14.0;
     let text_w = (inner.right() - right_w - text_left).max(80.0);
-    let name_job = highlighted(name, needles, FontId::new(14.5, medium()), p.text, p.accent, text_w);
+    let name_job = highlighted(name, needles, FontId::new(14.5, medium()), name_color, p.accent, text_w);
     let name_g = ui.fonts_mut(|f| f.layout_job(name_job));
-    painter.galley(Pos2::new(text_left, inner.top() + 6.0), name_g, p.text);
+    painter.galley(Pos2::new(text_left, inner.top() + 6.0), name_g, name_color);
 
     // the snippet runs under the name and the date column, to the right edge
     let snip_w = inner.right() - 14.0 - text_left;
@@ -3375,7 +3408,7 @@ fn paint_content_row(
             painter.rect_filled(bar, 3.5, p.line);
         }
     }
-    let folder_text = middle_elide(ui, folder, FontId::proportional(12.0), text_w);
+    let folder_text = middle_elide(ui, &folder, FontId::proportional(12.0), text_w);
     let folder_rect =
         painter.text(Pos2::new(text_left, inner.top() + 47.0), Align2::LEFT_TOP, folder_text, FontId::proportional(12.0), p.text3);
     if !copies.is_empty() {

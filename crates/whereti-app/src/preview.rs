@@ -135,7 +135,7 @@ impl Preview {
         self.current = key.clone();
         self.scroll_to_match = true;
         if let Some(key) = key {
-            if self.cache.iter().any(|c| c.key == key) {
+            if self.cache.iter().any(|c| c.key == key) || crate::away::is_away_path(&key.0) {
                 return;
             }
             let _ = self.tx.send(key);
@@ -184,7 +184,7 @@ impl Preview {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.add(egui::Label::new(egui::RichText::new(name).size(16.0).family(semibold()).color(p.text)).wrap());
-                ui.add(egui::Label::new(egui::RichText::new(folder).size(12.0).color(p.text2)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(crate::away::shown_folder(folder)).size(12.0).color(p.text2)).wrap());
             });
         });
         ui.add_space(6.0);
@@ -201,6 +201,15 @@ impl Preview {
             }
         }
         ui.label(egui::RichText::new(facts.join("  ·  ")).size(12.0).color(p.text3));
+        if crate::away::is_away_path(&row.path) {
+            // what was read from it before (a photo's place, a song's artist)
+            if let Some(info) = info {
+                details(ui, p, info, tz);
+            }
+            ui.add_space(10.0);
+            note(ui, p, tr("The drive is not connected"), &crate::away::connect_first(&row.path));
+            return;
+        }
         if let Some(info) = info {
             details(ui, p, info, tz);
             // text shown here that a search cannot find: say so, once the

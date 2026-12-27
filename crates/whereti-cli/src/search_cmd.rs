@@ -58,6 +58,7 @@ fn run_via_service(mut client: Client, args: &SearchArgs) -> Result<(), String> 
         query: query_text(&args.query),
         limit: args.limit as u32,
         usage: Vec::new(),
+        away: false,
         sort: match args.sort {
             Sort::Relevance => whereti_ipc::Sort::Relevance,
             Sort::Name => whereti_ipc::Sort::Name,
@@ -96,6 +97,7 @@ fn run_via_service(mut client: Client, args: &SearchArgs) -> Result<(), String> 
         limit: args.limit as u32,
         sort: whereti_ipc::Sort::Relevance,
         usage: Vec::new(),
+        away: false,
     });
     let t = Instant::now();
     if let Response::Content(c) = client.call(&content_req).map_err(|e| e.to_string())? {
@@ -288,7 +290,11 @@ pub fn status(args: StatusArgs) -> Result<(), String> {
             whereti_ipc::DriveChoice::LeaveOut => "left out",
             whereti_ipc::DriveChoice::Ask => "new: waits for an answer in the search window",
         };
-        let away = if d.connected { "" } else { " (not connected)" };
+        let away = match (d.connected, d.kept) {
+            (true, _) => "",
+            (_, true) => " (not connected; its files are remembered)",
+            _ => " (not connected)",
+        };
         outln!("drive          {}: {} · {}{away} · {choice}", d.letter, if d.label.is_empty() { "-" } else { d.label.as_str() }, bytes(d.size));
     }
     if args.log {

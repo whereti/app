@@ -44,6 +44,8 @@ pub struct SettingsState {
     pub learn: bool,
     /// Keep the searches made, for the Up arrow and the empty page (history.rs).
     pub remember_searches: bool,
+    /// Show files on drives that are not connected now, in grey.
+    pub away_files: bool,
     /// The welcome page asked about recognising objects and animals in
     /// photos (asked once; the switch stays in Settings > Search).
     pub photo_tags_asked: bool,
@@ -110,6 +112,7 @@ impl SettingsState {
             updates: true,
             learn: true,
             remember_searches: true,
+            away_files: true,
             photo_tags_asked: false,
             config: None,
             exclusions: Vec::new(),
@@ -131,6 +134,7 @@ impl SettingsState {
                     Some(("updates", "off")) => s.updates = false,
                     Some(("learn", "off")) => s.learn = false,
                     Some(("searches", "off")) => s.remember_searches = false,
+                    Some(("away_files", "off")) => s.away_files = false,
                     Some(("photo_tags_asked", "yes")) => s.photo_tags_asked = true,
                     _ => {}
                 }
@@ -171,6 +175,9 @@ impl SettingsState {
         }
         if !self.remember_searches {
             text.push_str("searches=off\n");
+        }
+        if !self.away_files {
+            text.push_str("away_files=off\n");
         }
         if self.photo_tags_asked {
             text.push_str("photo_tags_asked=yes\n");
@@ -687,6 +694,8 @@ fn search(app: &mut WheretiApp, ui: &mut egui::Ui, p: &Palette) {
                 let title = crate::app::drive_name(d);
                 let text = match (d.system, d.connected, d.choice) {
                     (true, ..) => tr("Windows runs from it: always searched."),
+                    (_, false, DriveChoice::Search) if app.settings.away_files => tr("Not connected now. Its files are shown in grey."),
+                    (_, false, DriveChoice::Search) => tr("Not connected now. Its files are remembered."),
                     (_, false, _) => tr("Left out. Not connected now."),
                     (_, _, DriveChoice::Ask) => tr("New: not searched until you choose."),
                     (_, _, DriveChoice::LeaveOut) => tr("Left out."),
@@ -706,6 +715,22 @@ fn search(app: &mut WheretiApp, ui: &mut egui::Ui, p: &Palette) {
                     app.set_drive(d.serial, search);
                 }
             }
+            line(ui, p);
+            let title = tr("Files on drives that are not connected");
+            row(
+                ui,
+                p,
+                title,
+                tr("Shown in grey, with the drive they are on. Turned off, they are only remembered: they are found again as soon as the drive is back. Only administrators of this PC see them."),
+                |ui| {
+                    let mut on = app.settings.away_files;
+                    if toggle(ui, p, &mut on, title).clicked() {
+                        app.settings.away_files = on;
+                        app.settings.save();
+                        app.run_search();
+                    }
+                },
+            );
             ui.add_space(8.0);
         });
         ui.add_space(14.0);

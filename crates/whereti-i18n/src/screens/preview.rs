@@ -314,4 +314,15 @@ pub const ENTRIES: &[Entry] = &[
         pt_br: "O whereti não conseguiu ler o texto deste arquivo, então uma pesquisa não o encontra.",
         ro: "whereti nu a putut citi textul acestui fișier, așa că o căutare nu îl găsește.",
     },
+    Entry {
+        en: "The drive is not connected",
+        note: "Title in the preview pane for a file on an unplugged drive.",
+        de: "Das Laufwerk ist nicht angeschlossen",
+        es: "La unidad no está conectada",
+        fr: "Le lecteur n'est pas branché",
+        it: "L'unità non è collegata",
+        pl: "Dysk nie jest podłączony",
+        pt_br: "A unidade não está conectada",
+        ro: "Discul nu e conectat",
+    },
 ];

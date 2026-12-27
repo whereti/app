@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 pub const PIPE_NAME: &str = r"\\.\pipe\whereti";
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 const MAX_MESSAGE: usize = 64 << 20;
 /// What the service reads from a client in one request: requests are small
 /// (500 exclusion paths fit easily), so no client makes it hold 64 MB.
@@ -68,6 +68,11 @@ pub struct SearchRequest {
     /// weight 1-12): ranked higher. Kept on the user's PC by the app; the
     /// service only uses them for this one search.
     pub usage: Vec<(String, u8)>,
+    /// Also files on drives that are not connected. Their paths start with
+    /// the drive's mark (`DriveEntry::mark`) in place of its letter. Only for
+    /// an administrator's account: who may see them cannot be asked of a
+    /// drive that is not there.
+    pub away: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +279,11 @@ pub struct DriveEntry {
     /// The drive Windows runs from: always searched.
     pub system: bool,
     pub choice: DriveChoice,
+    /// What its files' paths start with while it is not connected
+    /// (whereti_query::is_away).
+    pub mark: char,
+    /// Not connected, and its files are remembered.
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -984,7 +994,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut c = Client::connect_to(&name, Duration::from_secs(5)).unwrap();
                     for k in 0..50u32 {
-                        let req = Request::Search(SearchRequest { query: "x".into(), limit: t * 100 + k, sort: Sort::Name, usage: Vec::new() });
+                        let req = Request::Search(SearchRequest { query: "x".into(), limit: t * 100 + k, sort: Sort::Name, usage: Vec::new(), away: false });
                         match c.call(&req).unwrap() {
                             Response::Search(r) => assert_eq!(r.total, (t * 100 + k) as u64),
                             other => panic!("{other:?}"),

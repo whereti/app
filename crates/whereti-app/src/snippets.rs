@@ -133,6 +133,9 @@ impl Snippets {
     /// The line for a visible content row; asks for it the first time (and
     /// again once the file changed).
     pub fn get(&mut self, row: &Row) -> Line {
+        if crate::away::is_away_path(&row.path) {
+            return Line::NoExcerpt; // the drive is not there to read it
+        }
         let key = (row.path.clone(), row.size, row.modified);
         match self.made.get(&key) {
             Some(Some(s)) => Line::Excerpt(s.clone()),

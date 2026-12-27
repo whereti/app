@@ -24,8 +24,10 @@ use whereti_ipc::{
     Caller, ConfigReply, Request, Response, Row, SearchReply, Sort, StatusReply, VolumeStatus, PROTOCOL_VERSION,
 };
 use whereti_ntfs::Volume;
+use whereti_query::{is_away, is_away_path};
 
 use crate::content::{self, Content};
+use crate::drives::letters_now;
 use crate::log::Logger;
 use crate::sync::{self, Batch, JournalMsg, JournalRead, Prefetched};
 use crate::system::{self, Background};
@@ -304,7 +306,9 @@ impl Engine {
                         ..Default::default()
                     });
                 };
-                let query = whereti_query::parse(&r.query, &system::date_ctx());
+                let away = AwayCaller::new(caller, r.away);
+                let query = away.query(idx, whereti_query::parse(&r.query, &system::date_ctx()));
+                let caller: &dyn Caller = &away;
                 let opts = SearchOptions {
                     limit: r.limit.min(MAX_LIMIT) as usize,
                     sort: match r.sort {
@@ -390,7 +394,9 @@ impl Engine {
             Request::GetConfig => {
                 let guard = self.shared.index.read();
                 let (volumes, exclusions) = match guard.as_ref() {
-                    Some(idx) => (idx.volumes().iter().map(|v| v.letter()).collect(), idx.exclusions().to_vec()),
+                    Some(idx) => {
+                        (idx.volumes().iter().map(|v| v.letter()).filter(|&l| !is_away(l)).collect(), idx.exclusions().to_vec())
+                    }
                     None => (Vec::new(), Vec::new()),
                 };
                 let skipped = guard.as_ref().map(|i| i.skipped()).unwrap_or_default();
@@ -430,9 +436,10 @@ impl Engine {
                 let Some(idx) = guard.as_ref() else {
                     return Response::Content(Default::default());
                 };
-                let query = whereti_query::parse(&r.query, &system::date_ctx());
+                let away = AwayCaller::new(caller, r.away);
+                let query = away.query(idx, whereti_query::parse(&r.query, &system::date_ctx()));
                 let active = self.shared.activity.ranking(idx);
-                Response::Content(self.content.search(idx, &query, r.limit.min(MAX_LIMIT) as usize, &r.usage, active, caller))
+                Response::Content(self.content.search(idx, &query, r.limit.min(MAX_LIMIT) as usize, &r.usage, active, &away))
             }
             Request::ScanUnindexed(r) => {
                 let query = whereti_query::parse(&r.query, &system::date_ctx());
@@ -459,7 +466,7 @@ impl Engine {
                 }
             }
             Request::FileInfo { path } => {
-                if !caller.can_read(std::slice::from_ref(&path)).first().copied().unwrap_or(false) {
+                if !AwayCaller::new(caller, true).can_read(std::slice::from_ref(&path)).first().copied().unwrap_or(false) {
                     return Response::FileInfo(Default::default());
                 }
                 let key = {
@@ -482,7 +489,7 @@ impl Engine {
                         .find(|&e| idx.full_path(e).eq_ignore_ascii_case(&path))
                         .and_then(|e| {
                         let record = idx.records_of(&[e]).into_iter().next().flatten()?;
-                        Some((whereti_content::key(idx.volume_of(e).letter(), record), idx.flags(e)))
+                        Some((whereti_content::key(idx.id_of(e), record), idx.flags(e)))
                     })
                 };
                 Response::FileInfo(
@@ -507,7 +514,9 @@ impl Engine {
                 let Some(idx) = guard.as_ref() else {
                     return Response::Content(Default::default());
                 };
-                Response::Content(self.content.search_meaning(idx, &query, &q, r.limit.min(MAX_LIMIT) as usize, caller))
+                let away = AwayCaller::new(caller, r.away);
+                let query = away.query(idx, query);
+                Response::Content(self.content.search_meaning(idx, &query, &q, r.limit.min(MAX_LIMIT) as usize, &away))
             }
             Request::SetPhotoTags { on } => {
                 self.log(format!("photo recognition turned {} by a client", if on { "on" } else { "off" }));
@@ -541,10 +550,16 @@ impl Engine {
             },
             Request::Status => {
                 let guard = self.shared.index.read();
+                let kept: Vec<char> =
+                    guard.as_ref().map(|i| i.volumes().iter().map(|v| v.letter()).filter(|&l| is_away(l)).collect()).unwrap_or_default();
                 let (entries, volumes) = match guard.as_ref() {
                     Some(idx) => (
                         idx.live_len() as u64,
-                        idx.volumes().iter().map(|v| VolumeStatus { letter: v.letter(), next_usn: v.next_usn }).collect(),
+                        idx.volumes()
+                            .iter()
+                            .filter(|v| !is_away(v.letter()))
+                            .map(|v| VolumeStatus { letter: v.letter(), next_usn: v.next_usn })
+                            .collect(),
                     ),
                     None => (0, Vec::new()),
                 };
@@ -572,10 +587,54 @@ impl Engine {
                         let ok = caller.can_list(&top);
                         top.into_iter().zip(ok).filter_map(|(f, ok)| ok.then_some(f)).collect()
                     }),
-                    drives: self.shared.drives.entries(),
+                    drives: self.shared.drives.entries(&kept),
                 })
             }
         }
+    }
+}
+
+/// A caller, answered also for files on drives that are not connected.
+/// Windows cannot be asked who may open those: only an administrator's
+/// account sees them, and only when it asked to (`on`).
+pub(crate) struct AwayCaller<'a> {
+    caller: &'a dyn Caller,
+    on: bool,
+}
+
+impl AwayCaller<'_> {
+    pub(crate) fn new(caller: &dyn Caller, on: bool) -> AwayCaller<'_> {
+        AwayCaller { caller, on: on && caller.is_admin() }
+    }
+
+    /// `query`, without those files when they are not to be shown.
+    pub(crate) fn query(&self, idx: &NameIndex, mut query: whereti_query::Query) -> whereti_query::Query {
+        // (an empty query finds nothing, and stays so)
+        if !self.on && idx.has_away() && !query.clauses.is_empty() {
+            query.clauses.push(whereti_query::Clause { negated: false, any_of: vec![whereti_query::Term::Connected] });
+        }
+        query
+    }
+
+    fn ask(&self, paths: &[String], ask: impl FnOnce(&[String]) -> Vec<bool>) -> Vec<bool> {
+        if !paths.iter().any(|p| is_away_path(p)) {
+            return ask(paths);
+        }
+        let here: Vec<String> = paths.iter().filter(|p| !is_away_path(p)).cloned().collect();
+        let mut here = ask(&here).into_iter();
+        paths.iter().map(|p| if is_away_path(p) { self.on } else { here.next().unwrap_or(false) }).collect()
+    }
+}
+
+impl Caller for AwayCaller<'_> {
+    fn can_read(&self, paths: &[String]) -> Vec<bool> {
+        self.ask(paths, |p| self.caller.can_read(p))
+    }
+    fn can_list(&self, dirs: &[String]) -> Vec<bool> {
+        self.ask(dirs, |p| self.caller.can_list(p))
+    }
+    fn is_admin(&self) -> bool {
+        self.caller.is_admin()
     }
 }
 
@@ -658,7 +717,9 @@ impl Worker {
 
     /// Swaps in a new index. Entry numbers change: what was kept by number
     /// (the work-folder ranking) is rebuilt.
-    fn set_index(&self, idx: NameIndex) {
+    fn set_index(&self, mut idx: NameIndex) {
+        let volumes: Vec<(char, u64)> = idx.volumes().iter().map(|v| (v.letter(), v.serial)).collect();
+        idx.set_ids(self.shared.drives.ids(&volumes));
         let mut guard = self.shared.index.write();
         *guard = Some(idx);
         self.shared.activity.index_replaced();
@@ -819,8 +880,20 @@ impl Worker {
         // get scanned below.
         self.shared.drives.adopt(index.volumes().iter().map(|v| (v.letter(), v.serial)));
         let present = self.present();
+        let volumes: Vec<(char, u64)> = index.volumes().iter().map(|v| (v.letter(), v.serial)).collect();
+        let mut index = index;
+        let (moved, mut gone) = letters_now(&volumes, &present, |s| self.shared.drives.keep(s));
+        for &(v, letter) in &moved {
+            self.log(if is_away(letter) {
+                format!("{}: not connected; its files are remembered", volumes[v].0)
+            } else {
+                format!("{letter}: back; looking for what changed")
+            });
+            index.set_letter(v, letter);
+            self.dirty = true;
+        }
         let indexed: Vec<char> = index.volumes().iter().map(|v| v.letter()).collect();
-        let gone: Vec<char> = indexed.iter().copied().filter(|l| !present.iter().any(|d| d.letter == *l)).collect();
+        gone.extend(indexed.iter().filter(|l| !is_away(**l) && !present.iter().any(|d| d.letter == **l)));
         let index = if gone.is_empty() {
             index
         } else {
@@ -836,6 +909,14 @@ impl Worker {
         self.shared.set_state("catching up");
         for v in 0..self.vols.len() {
             let letter = self.letter(v);
+            if is_away(letter) {
+                continue;
+            }
+            // back since the last time: it may have changed elsewhere
+            if moved.iter().any(|m| m.1 == letter) {
+                rescan.push(letter);
+                continue;
+            }
             let t = Instant::now();
             match self.catch_up(v).unwrap_or_else(|e| {
                 self.log(format!("{e} → full rescan"));
@@ -1166,6 +1247,13 @@ impl Worker {
             }
         }
         let scanned: Vec<char> = fresh.iter().map(|s| s.letter).collect();
+        // a drive read anew is not also remembered as unplugged
+        {
+            let guard = self.shared.index.read();
+            let volumes = guard.as_ref().expect("index").volumes();
+            let stale = volumes.iter().filter(|v| is_away(v.letter()) && fresh.iter().any(|s| walk::same_volume(s.serial, v.serial)));
+            gone.extend(stale.map(|v| v.letter()));
+        }
         if !fresh.is_empty() || !gone.is_empty() {
             let rebuilt = {
                 let guard = self.shared.index.read();
@@ -1231,7 +1319,18 @@ impl Worker {
         for &l in &letters {
             self.stop_reader(l);
         }
-        let mut scans = Vec::new();
+        // the drives not connected are built again from what the index has;
+        // what the new exclusions bring back is found when they are read
+        // again, as they return (WALKED: no journal to go on from)
+        let away: Vec<char> = letters.iter().copied().filter(|&l| is_away(l)).collect();
+        let mut scans = if away.is_empty() {
+            Vec::new()
+        } else {
+            self.shared.index.read().as_ref().expect("index").volume_scans(&away)
+        };
+        for s in &mut scans {
+            (s.journal_id, s.next_usn) = (WALKED, 0);
+        }
         let drives: Vec<Drive> = self.present()
             .into_iter()
             .filter(|d| letters.contains(&d.letter) && !self.released.contains_key(&d.letter))
@@ -1277,7 +1376,7 @@ impl Worker {
         self.last_reconcile = Instant::now();
         let letters: Vec<char> = {
             let guard = self.shared.index.read();
-            guard.as_ref().expect("index").volumes().iter().map(|v| v.letter()).collect()
+            guard.as_ref().expect("index").volumes().iter().map(|v| v.letter()).filter(|&l| !is_away(l)).collect()
         };
         let before = self.shared.index.read().as_ref().map_or(0, NameIndex::live_len);
         self.log("daily check: full rescan");
@@ -1443,8 +1542,19 @@ impl Worker {
                 shared.log.log(format!("{why}; its folders are walked instead"));
             }
         };
-        let s = sync::scan_any(d, self.cfg.threads, &|| shared.drives.wanted(d), &mut walked)?;
+        let mut s = sync::scan_any(d, self.cfg.threads, &|| shared.drives.wanted(d), &mut walked)?;
         if s.journal_id == WALKED {
+            let before = {
+                let guard = shared.index.read();
+                guard.as_ref().and_then(|idx| {
+                    // walked before too (an MFT's numbers mean nothing to a walk)
+                    let v = idx.volumes().iter().find(|v| v.journal_id == WALKED && walk::same_volume(v.serial, d.serial))?;
+                    idx.volume_scans(&[v.letter()]).pop()
+                })
+            };
+            if let Some(b) = before {
+                walk::keep_records(&mut s.scan, &b.scan);
+            }
             self.walks.insert(d.letter, (Instant::now(), t.elapsed(), walk::fingerprint(&s)));
         } else {
             // followed through its journal now: no more walks
@@ -1453,9 +1563,65 @@ impl Worker {
         Ok(s)
     }
 
-    /// Adds drives that appeared and drops drives that are gone.
+    /// Drives unplugged go by their mark in the index, and drives back by
+    /// their letter. Returned: the drives to look at again (those back,
+    /// which may have changed elsewhere, and those to forget).
+    fn move_letters(&mut self, present: &[Drive]) -> Vec<char> {
+        let volumes: Vec<(char, u64)> = {
+            let guard = self.shared.index.read();
+            guard.as_ref().expect("index").volumes().iter().map(|v| (v.letter(), v.serial)).collect()
+        };
+        let (moved, mut again) = letters_now(&volumes, present, |s| self.shared.drives.keep(s));
+        if moved.is_empty() {
+            return again;
+        }
+        for &(v, _) in &moved {
+            let old = volumes[v].0;
+            if is_away(old) {
+                continue;
+            }
+            // nothing goes on under the letter it had
+            self.stop_reader(old);
+            self.unrelease(old);
+            if let Some(n) = self.notify.remove(&old) {
+                Removal::unwatch(n);
+            }
+            self.walks.remove(&old);
+            self.retry.remove(&old);
+            self.saved_usn.remove(&old);
+            if v < self.vols.len() {
+                self.vols[v] = None;
+                self.open[v].clear();
+                self.journal_max[v] = 0;
+            }
+        }
+        {
+            let mut guard = self.shared.index.write();
+            let idx = guard.as_mut().expect("index");
+            for &(v, letter) in &moved {
+                idx.set_letter(v, letter);
+            }
+        }
+        self.shared.activity.index_replaced();
+        for &(v, letter) in &moved {
+            if is_away(letter) {
+                self.log(format!("{}: disconnected; its files are remembered", volumes[v].0));
+            } else {
+                self.log(format!("{letter}: back, found again at once; looking for what changed"));
+                again.push(letter);
+            }
+        }
+        self.dirty = true;
+        if let Some(c) = self.shared.content.get() {
+            c.recheck();
+        }
+        again
+    }
+
+    /// Adds drives that appeared, and lets go of drives that are gone.
     fn check_drives(&mut self) {
         let present = self.present();
+        let mut changed = self.move_letters(&present);
         let indexed: Vec<(char, u64)> = {
             let guard = self.shared.index.read();
             guard.as_ref().expect("index").volumes().iter().map(|v| (v.letter(), v.serial)).collect()
@@ -1463,7 +1629,6 @@ impl Worker {
         let now = Instant::now();
         // Drives let go for a removal: another disk under that letter is
         // scanned; the same disk still there after a while was not removed.
-        let mut changed: Vec<char> = Vec::new();
         let mut back: Vec<char> = Vec::new();
         for (&l, r) in &self.released {
             let Some(d) = present.iter().find(|d| d.letter == l) else { continue };
@@ -1490,6 +1655,7 @@ impl Worker {
         let mut other_disk: Vec<char> = Vec::new();
         for &(l, serial) in &indexed {
             match present.iter().find(|d| d.letter == l) {
+                None if is_away(l) => {}
                 None => changed.push(l),
                 Some(_) if self.released.contains_key(&l) => {}
                 // another disk under the same letter: at once, whatever the
@@ -1733,7 +1899,11 @@ fn moved_far(saved: i64, now: i64, max: f64) -> bool {
 
 /// "C: D:"
 fn letters_text(letters: &[char]) -> String {
-    letters.iter().map(|l| format!("{l}:")).collect::<Vec<_>>().join(" ")
+    letters
+        .iter()
+        .map(|&l| if is_away(l) { "(a drive not connected)".to_string() } else { format!("{l}:") })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The drive Windows runs from: if it cannot be indexed, nothing works.

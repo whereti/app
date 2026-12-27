@@ -9,6 +9,7 @@
 //! removed safely at any time. Changes are found by walking again now and
 //! then (see the engine); a walk that finds nothing new changes nothing.
 
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io;
 
@@ -215,6 +216,46 @@ fn walk_tree_until(root: &str, keep_going: &dyn Fn() -> bool) -> io::Result<MftS
     Ok(scan)
 }
 
+/// Gives the files of a new walk the record numbers they had at the last
+/// one (`before`), found by folder and name. A walk numbers what it finds in
+/// order: one new file would otherwise renumber everything after it, and
+/// what was read from those files would be read again.
+pub fn keep_records(scan: &mut MftScan, before: &MftScan) {
+    let mut had: HashMap<(u64, &str), u64> = HashMap::with_capacity(before.entries.len());
+    let mut used: HashSet<u64> = HashSet::with_capacity(before.entries.len());
+    for e in before.entries.iter().filter(|e| e.record != ROOT_RECORD) {
+        // (one entry per file: walks see no hard links)
+        if used.insert(e.record) {
+            had.insert((e.parent, before.name(e)), e.record);
+        }
+    }
+    // new files after all those before them; a number freed by a deleted
+    // file is used again only when the list has grown far past the files
+    let top = used.iter().copied().max().unwrap_or(0).max(FIRST_RECORD - 1);
+    let sparse = top > 2 * scan.entries.len() as u64 + 1_000_000;
+    let mut next = if sparse { FIRST_RECORD } else { top + 1 };
+    let mut now: HashMap<u64, u64> = HashMap::with_capacity(scan.entries.len());
+    now.insert(ROOT_RECORD, ROOT_RECORD);
+    for i in 0..scan.entries.len() {
+        let e = scan.entries[i];
+        if e.record == ROOT_RECORD {
+            continue;
+        }
+        // a folder comes before what is in it: its number is known
+        let parent = now.get(&e.parent).copied().unwrap_or(ROOT_RECORD);
+        let record = had.get(&(parent, scan.name(&e))).copied().unwrap_or_else(|| {
+            while used.contains(&next) {
+                next += 1;
+            }
+            next += 1;
+            next - 1
+        });
+        now.insert(e.record, record);
+        scan.entries[i].record = record;
+        scan.entries[i].parent = parent;
+    }
+}
+
 /// Two serial numbers of the same volume. An MFT scan keeps NTFS's 64-bit
 /// serial, `drives()` the 32-bit one Windows shows, which is its low half.
 pub fn same_volume(a: u64, b: u64) -> bool {
@@ -268,6 +309,35 @@ mod tests {
         assert_eq!(by_name("notes.txt").size, 5);
         assert!(beach.modified > 0);
         assert_eq!(scan.entries.len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_file_renumbers_nothing() {
+        let root = tree("renumber");
+        let first = walk_tree(root.to_str().unwrap()).unwrap();
+        let record = |s: &MftScan, n: &str| s.entries.iter().find(|e| s.name(e) == n).map(|e| (e.record, e.parent));
+        // a folder that comes first, with a file of a name used elsewhere,
+        // and one file deleted
+        std::fs::create_dir(root.join("Album")).unwrap();
+        std::fs::write(root.join("Album").join("notes.txt"), "other").unwrap();
+        std::fs::remove_file(root.join("notes.txt")).unwrap();
+        let mut again = walk_tree(root.to_str().unwrap()).unwrap();
+        keep_records(&mut again, &first);
+        for n in ["Photos", "2025", "beach ă.jpg"] {
+            assert_eq!(record(&again, n), record(&first, n), "{n}");
+        }
+        let (album, _) = record(&again, "Album").unwrap();
+        let (notes, inside) = record(&again, "notes.txt").unwrap();
+        assert_eq!(inside, album);
+        assert_ne!(notes, record(&first, "notes.txt").unwrap().0, "another file, another number");
+        let numbers: HashSet<u64> = again.entries.iter().map(|e| e.record).collect();
+        assert_eq!(numbers.len(), again.entries.len());
+        // and nothing changed is the same walk again
+        let mut same = walk_tree(root.to_str().unwrap()).unwrap();
+        keep_records(&mut same, &again);
+        let list = |s: &MftScan| s.entries.iter().map(|e| (e.record, e.parent, s.name(e).to_string())).collect::<Vec<_>>();
+        assert_eq!(list(&same), list(&again));
         let _ = std::fs::remove_dir_all(&root);
     }
 

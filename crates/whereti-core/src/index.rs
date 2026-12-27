@@ -143,6 +143,10 @@ pub struct NameIndex {
     /// record -> (parent record, folded name). A change seen later in one
     /// of them, still there, is not a folder come in from elsewhere.
     pub(crate) left_out: LeftOut,
+    /// Per volume: the character its files go by in the content index, which
+    /// stays the same when the drive's letter changes (`set_ids`). Empty:
+    /// its letter.
+    pub(crate) ids: Vec<char>,
 
     // ---- live overlay (empty in a compact index) ----
     /// Names of renamed / added entries.
@@ -175,6 +179,55 @@ impl NameIndex {
 
     pub fn exclusions(&self) -> &[String] {
         &self.exclusions
+    }
+
+    /// What each volume goes by in the content index, in the order of
+    /// `volumes`. Not saved with the index: given again to each new one.
+    pub fn set_ids(&mut self, ids: Vec<char>) {
+        debug_assert_eq!(ids.len(), self.volumes.len());
+        self.ids = ids;
+    }
+
+    fn id(&self, vol: usize) -> char {
+        self.ids.get(vol).copied().unwrap_or_else(|| self.volumes[vol].letter())
+    }
+
+    /// The volume id of an entry, for its key in the content index.
+    pub fn id_of(&self, i: u32) -> char {
+        self.id(self.volume[i as usize] as usize)
+    }
+
+    /// The volume id at `vol`.
+    pub fn volume_id(&self, vol: usize) -> char {
+        self.id(vol)
+    }
+
+    /// The volume with this id.
+    pub fn volume_by_id(&self, id: char) -> Option<usize> {
+        (0..self.volumes.len()).find(|&v| self.id(v) == id)
+    }
+
+    /// The volume goes by another letter from now on: its drive came back
+    /// under another one, or is unplugged (whereti_query::is_away).
+    pub fn set_letter(&mut self, vol: usize, letter: char) {
+        let old = self.volumes[vol].letter();
+        self.volumes[vol].letter = letter as u32;
+        for c in self.skipped.0.iter_mut().filter(|c| c.0 == old) {
+            c.0 = letter;
+        }
+        if let Some(folders) = self.left_out.remove(&old) {
+            self.left_out.insert(letter, folders);
+        }
+    }
+
+    /// Does the index hold drives that are not connected?
+    pub fn has_away(&self) -> bool {
+        self.volumes.iter().any(|v| whereti_query::is_away(v.letter()))
+    }
+
+    /// Is this entry on a drive that is not connected?
+    pub fn is_away(&self, i: u32) -> bool {
+        whereti_query::is_away(self.volume_of(i).letter())
     }
 
     /// What each exclusion left out, all drives together, in the order of

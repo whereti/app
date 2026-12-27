@@ -130,7 +130,7 @@ fn usage_for(query: &str, cases: &[Case], now: u64) -> Vec<(String, u8)> {
 }
 
 fn rank_of(client: &mut Client, query: &str, expected: &str, usage: Vec<(String, u8)>) -> Result<(Option<usize>, String), String> {
-    let req = Request::Search(SearchRequest { query: query.to_string(), limit: DEPTH, sort: Sort::Relevance, usage });
+    let req = Request::Search(SearchRequest { query: query.to_string(), limit: DEPTH, sort: Sort::Relevance, usage, away: false });
     match client.call(&req).map_err(|e| e.to_string())? {
         Response::Search(reply) => {
             let rank = reply.rows.iter().position(|r| r.path.eq_ignore_ascii_case(expected)).map(|p| p + 1);

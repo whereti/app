@@ -50,6 +50,9 @@ pub enum Term {
     FilesOnly,
     /// Not hidden, not system, not inside program / cache / build folders.
     Mine,
+    /// On a drive connected now (see `is_away`). Never typed: added by the
+    /// service.
+    Connected,
     /// Content search (not available in the name index).
     Content(String),
     /// Where a photo was taken: a town, region or country (`loc:roma`),
@@ -64,6 +67,23 @@ pub enum Term {
     Dupe,
     /// Every term must match (e.g. `folder:raport` = folder AND "raport").
     All(Vec<Term>),
+}
+
+/// A drive unplugged while whereti remembers its files has no letter: in
+/// the index and in paths it goes by a mark of its own, a character from
+/// here on (Unicode's private use, never a letter of a drive nor the start
+/// of a real path).
+pub const AWAY_FIRST: char = '\u{E000}';
+pub const AWAY_LAST: char = '\u{EFFF}';
+
+/// The mark of a drive that is not connected?
+pub fn is_away(letter: char) -> bool {
+    (AWAY_FIRST..=AWAY_LAST).contains(&letter)
+}
+
+/// Is this path on a drive that is not connected?
+pub fn is_away_path(path: &str) -> bool {
+    path.starts_with(is_away)
 }
 
 /// A file property condition (`Term::Prop`).

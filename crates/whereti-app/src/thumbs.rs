@@ -88,7 +88,7 @@ impl Thumbs {
         }
         // a NAS asleep would hold the one thumbnail thread for its timeout:
         // network files show their icon
-        if crate::win::is_network_path(path) {
+        if crate::win::is_network_path(path) || crate::away::is_away_path(path) {
             self.cache.insert(path.to_string(), None);
             return None;
         }

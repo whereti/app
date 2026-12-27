@@ -101,7 +101,7 @@ fn refresh_open(index: &mut NameIndex, vols: &[Volume], open: &[HashSet<u64>]) -
         if open[v].is_empty() {
             continue;
         }
-        let batch = Batch { records: open[v].iter().copied().collect(), created: HashSet::new() };
+        let batch = Batch { records: open[v].iter().copied().collect(), created: HashSet::new(), own: Default::default() };
         n += apply(index, v, vol, &batch)?.records;
     }
     Ok(n)

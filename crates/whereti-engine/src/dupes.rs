@@ -59,6 +59,7 @@ pub fn size_groups(idx: &NameIndex, query: &Query, within: Option<&HashSet<u32>>
         rest.clauses.push(c.clone());
     }
     rest.clauses.push(Clause { negated: false, any_of: vec![Term::FilesOnly] });
+    rest.clauses.push(Clause { negated: false, any_of: vec![Term::Connected] });
     // never cloud-only files (reading them would download them)
     let skip = FLAG_CLOUD | if placed { 0 } else { FLAG_NOISE | FLAG_HIDDEN | FLAG_SYSTEM };
     let entries: Vec<u32> = idx

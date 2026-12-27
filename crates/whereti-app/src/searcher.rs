@@ -29,6 +29,8 @@ pub struct Job {
     pub recent: bool,
     /// Also look for documents close in meaning (search by meaning is on).
     pub meaning: bool,
+    /// Also files on drives that are not connected (Settings).
+    pub away: bool,
 }
 
 pub enum Update {
@@ -400,7 +402,7 @@ fn worker(jobs: Receiver<Msg>, out: Sender<Update>, wake: impl Fn()) {
             }
             if let Some(job) = p.search {
                 let usage = crate::usage::for_query(&job.query);
-                let req = Request::Search(SearchRequest { query: job.query.clone(), limit: job.limit, sort: job.sort, usage });
+                let req = Request::Search(SearchRequest { query: job.query.clone(), limit: job.limit, sort: job.sort, usage, away: job.away });
                 let t = Instant::now();
                 match call(c, &req)? {
                     Response::Search(mut reply) => {
@@ -436,6 +438,7 @@ fn worker(jobs: Receiver<Msg>, out: Sender<Update>, wake: impl Fn()) {
                                 limit: 200,
                                 sort: job.sort,
                                 usage,
+                                away: job.away,
                             });
                             if let Response::Content(reply) = call(c, &req)? {
                                 let _ = out.send(Update::Content { generation: job.generation, reply });
@@ -451,6 +454,7 @@ fn worker(jobs: Receiver<Msg>, out: Sender<Update>, wake: impl Fn()) {
                                             limit: 20,
                                             sort: job.sort,
                                             usage: Vec::new(),
+                                            away: job.away,
                                         });
                                         if let Response::Content(reply) = call(c, &req)? {
                                             let _ = out.send(Update::Meaning { generation: job.generation, reply });
@@ -518,7 +522,7 @@ fn refresh_rows(reply: &mut SearchReply) {
     let mut k = 0;
     reply.rows.retain_mut(|row| {
         k += 1;
-        if k > REFRESHED || row.path.starts_with(r"\\") {
+        if k > REFRESHED || row.path.starts_with(r"\\") || crate::away::is_away_path(&row.path) {
             return true;
         }
         match std::fs::metadata(&row.path) {
