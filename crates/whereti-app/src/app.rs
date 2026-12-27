@@ -31,6 +31,8 @@ const RESULT_LIMIT: u32 = 500;
 /// is pointed out.
 const PROBLEM_DELAY: Duration = Duration::from_millis(800);
 const STATUS_EVERY: Duration = Duration::from_secs(2);
+/// How long a message stays at the bottom.
+const MESSAGE_FOR: Duration = Duration::from_secs(8);
 /// While indexing, the status is asked for this often even with the window
 /// hidden, for the tray icon's progress. Once ready: never while hidden.
 const STATUS_HIDDEN_EVERY: Duration = Duration::from_secs(5);
@@ -172,6 +174,12 @@ pub struct WheretiApp {
     scroll_to_selected: bool,
     scroll_offset: f32,
     view_height: f32,
+    /// Where the selected row was last drawn: the menu opened from the
+    /// keyboard comes up there.
+    selected_rect: Option<Rect>,
+    /// Files the Explorer menu was opened for, looked at again a few times:
+    /// Delete or Move there takes the row off the list (path, when, tries left).
+    menu_check: Option<(String, Instant, u8)>,
     pub(crate) status: Option<StatusReply>,
     /// Content indexing speed, for "~3 min left".
     eta: Eta,
@@ -183,6 +191,7 @@ pub struct WheretiApp {
     pub(crate) focus_search: bool,
     search_id: Option<egui::Id>,
     visible: bool,
+    minimized: bool,
     quitting: bool,
     tz: i32,
     pub(crate) accent: Color32,
@@ -280,6 +289,8 @@ impl WheretiApp {
             selected: 0,
             scroll_to_selected: false,
             scroll_offset: 0.0,
+            selected_rect: None,
+            menu_check: None,
             view_height: 0.0,
             status: None,
             eta: Eta::default(),
@@ -290,6 +301,7 @@ impl WheretiApp {
             focus_search: visible,
             search_id: None,
             visible,
+            minimized: false,
             hide_at_start: !visible,
             start_frames: 0,
             start_shown: false,
@@ -455,9 +467,20 @@ impl WheretiApp {
         }
     }
 
+    /// The message at the bottom, while it is shown.
+    fn shown_message(&self) -> Option<&str> {
+        self.message.as_ref().filter(|(_, at)| at.elapsed() < MESSAGE_FOR).map(|(m, _)| m.as_str())
+    }
+
     fn show(&mut self, ctx: &egui::Context) {
         // the clocks may have moved (summer time, travel) while it sat in the tray
         self.tz = shell::tz_offset();
+        // and the Windows accent colour may have been changed
+        let accent = theme::system_accent();
+        if accent != self.accent {
+            self.accent = accent;
+            theme::apply(ctx, accent);
+        }
         if self.hide_at_start {
             self.hide_at_start = false;
             if let Some(hwnd) = self.hwnd {
@@ -859,24 +882,38 @@ impl WheretiApp {
             self.help_open = false;
             return;
         }
+        // the list's keys are the list's only on its page: in Settings, Enter
+        // presses the button in focus and the arrows move between them
+        let settings_page = self.page == Page::Settings;
         let (down, up, pg_down, pg_up, ctrl_enter, enter, copy, esc, settings, menu, tab) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::PageDown),
-                i.consume_key(Modifiers::NONE, Key::PageUp),
-                i.consume_key(Modifiers::CTRL, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Enter),
-                i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::C),
+                search_page && i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                search_page && i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                search_page && i.consume_key(Modifiers::NONE, Key::PageDown),
+                search_page && i.consume_key(Modifiers::NONE, Key::PageUp),
+                search_page && i.consume_key(Modifiers::CTRL, Key::Enter),
+                !settings_page && i.consume_key(Modifiers::NONE, Key::Enter),
+                search_page && i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::C),
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::CTRL, Key::Comma),
-                i.consume_key(Modifiers::SHIFT, Key::F10),
+                search_page && (i.consume_key(Modifiers::SHIFT, Key::F10) | i.consume_key(Modifiers::NONE, Key::Menu)),
                 search_page && i.consume_key(Modifiers::NONE, Key::Tab),
             )
         });
         if settings {
             self.toggle_settings();
             return;
+        }
+        // Ctrl+1 … Ctrl+6: the tabs under the search box
+        if search_page {
+            const DIGITS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+            let picked = ctx.input_mut(|i| DIGITS.iter().position(|&k| i.consume_key(Modifiers::CTRL, k)));
+            if let Some(f) = picked.map(|n| Filter::ALL[n]).filter(|&f| f != self.filter) {
+                self.filter = f;
+                self.run_search();
+                self.focus_search = true;
+                return;
+            }
         }
         if self.page == Page::Settings {
             if esc {
@@ -988,11 +1025,10 @@ impl WheretiApp {
             ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.clear_selection());
         }
         if menu && current && !self.is_launch(self.selected) {
-            if let (Some(hwnd), Some(row)) = (self.hwnd, self.rows.get(self.selected)) {
-                if let Err(e) = crate::win::context_menu(hwnd, &row.path.clone()) {
-                    self.flash(e);
-                }
-            }
+            // at the row, not at the mouse, which can be on another monitor
+            let ppp = ctx.pixels_per_point();
+            let at = self.selected_rect.map(|r| ((r.left() + 44.0) * ppp, (r.bottom() - 4.0) * ppp)).map(|(x, y)| (x as i32, y as i32));
+            self.explorer_menu(self.selected, at);
         }
         if offline {
             // nothing to open on screen
@@ -1113,13 +1149,7 @@ impl WheretiApp {
     fn deleted(&mut self, path: &str, permanent: bool, result: Result<bool, String>) {
         match result {
             Ok(true) => {
-                // the row, and (a folder) the rows of what was inside it
-                // (the apps on top are not files: left as they are)
-                let (inside, apps) = (format!("{path}\\"), self.launch_items.len());
-                let gone = |r: &Row| r.path == path || r.path.starts_with(&inside);
-                while let Some(i) = self.rows.iter().skip(apps).position(gone).map(|i| i + apps) {
-                    self.remove_row(i);
-                }
+                self.take_off(path);
                 self.flash(if permanent { tr("Deleted") } else { tr("Moved to the Recycle Bin") });
             }
             Ok(false) => {}
@@ -1790,6 +1820,7 @@ impl WheretiApp {
         let mut menu_for: Option<usize> = None;
         let needles = highlight_needles(&self.query);
         self.snippets.begin_frame(&needles);
+        let mut selected_rect = None;
         let rows = &self.rows;
         let launch_items = &self.launch_items;
         let file_icons = &mut self.file_icons;
@@ -1817,6 +1848,9 @@ impl WheretiApp {
                     }
                     Item::Row(i) => i,
                 };
+                if i == selected {
+                    selected_rect = Some(rect);
+                }
                 let row = &rows[i];
                 if let Some(it) = launch_items.get(i) {
                     let resp = ui.interact(rect, list_id.with(i), Sense::click());
@@ -1872,6 +1906,7 @@ impl WheretiApp {
             }
         });
         self.snippets.end_frame();
+        self.selected_rect = selected_rect;
         self.scroll_offset = out.state.clamped_offset().y;
         self.view_height = out.inner_rect.height();
         self.after_list(ctx, clicked, dragged, menu_for);
@@ -1905,12 +1940,53 @@ impl WheretiApp {
             ctx.stop_dragging();
         }
         // Right click: the Explorer menu for that file.
-        if let (Some(i), Some(hwnd)) = (menu_for, self.hwnd) {
+        if let Some(i) = menu_for {
             self.selected = i;
-            let path = self.rows[i].path.clone();
-            if let Err(e) = crate::win::context_menu(hwnd, &path) {
-                self.flash(e);
+            self.explorer_menu(i, None);
+        }
+    }
+
+    /// The Explorer menu for result `i`, at `at` (pixels in the window), or
+    /// at the mouse.
+    fn explorer_menu(&mut self, i: usize, at: Option<(i32, i32)>) {
+        let (Some(hwnd), Some(path)) = (self.hwnd, self.rows.get(i).map(|r| r.path.clone())) else { return };
+        match crate::win::context_menu(hwnd, &path, at) {
+            // it may have deleted or moved the file (a NAS is not asked: it
+            // can take long to answer)
+            Ok(true) if !crate::win::is_network_path(&path) => {
+                self.menu_check = Some((path, Instant::now() + Duration::from_millis(300), 5));
             }
+            Ok(_) => {}
+            Err(e) => self.flash(e),
+        }
+    }
+
+    /// After a command from the Explorer menu: a file that is gone leaves
+    /// the list. Explorer can take a moment (it asks first), so a few looks.
+    fn check_after_menu(&mut self, ctx: &egui::Context) {
+        let Some((path, at, tries)) = self.menu_check.take() else { return };
+        let now = Instant::now();
+        if now < at {
+            ctx.request_repaint_after(at - now);
+            self.menu_check = Some((path, at, tries));
+            return;
+        }
+        let gone = std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if gone {
+            self.take_off(&path);
+        } else if tries > 1 {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            self.menu_check = Some((path, now + Duration::from_secs(1), tries - 1));
+        }
+    }
+
+    /// Takes a file off the list, and (a folder) what was inside it. The
+    /// apps on top are not files: left as they are.
+    fn take_off(&mut self, path: &str) {
+        let (inside, apps) = (format!("{path}\\"), self.launch_items.len());
+        let gone = |r: &Row| r.path == path || r.path.starts_with(&inside);
+        while let Some(i) = self.rows.iter().skip(apps).position(gone).map(|i| i + apps) {
+            self.remove_row(i);
         }
     }
 
@@ -1994,6 +2070,7 @@ impl WheretiApp {
             self.scroll_to_selected = false;
         }
         let (mut clicked, mut dragged, mut menu_for) = (None, None, None);
+        let mut selected_rect = None;
         let rows = &self.rows;
         let thumbs = &mut self.thumbs;
         let file_icons = &mut self.file_icons;
@@ -2029,6 +2106,9 @@ impl WheretiApp {
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, i == selected, name));
                     let painter = ui.painter_at(tile.expand(2.0));
                     let is_sel = i == selected;
+                    if is_sel {
+                        selected_rect = Some(tile);
+                    }
                     let fill = if is_sel { p.accent_soft } else if resp.hovered() { p.hover } else { p.surface };
                     painter.rect_filled(tile, 10.0, fill);
                     if is_sel {
@@ -2081,6 +2161,7 @@ impl WheretiApp {
         });
         // only the tiles on screen now are fetched
         self.thumbs.end_frame();
+        self.selected_rect = selected_rect;
         self.scroll_offset = out.state.clamped_offset().y;
         self.view_height = out.inner_rect.height();
         self.after_list(ctx, clicked, dragged, menu_for);
@@ -2388,16 +2469,14 @@ impl WheretiApp {
         let mut update_link = false;
         if let Some(o) = self.updater.offer() {
             // the line instead of the banner, and like it only while checking is on
-            if self.settings.updates && self.message.is_none() && self.page == Page::Search && !self.updater.banner(true) {
+            if self.settings.updates && self.shown_message().is_none() && self.page == Page::Search && !self.updater.banner(true) {
                 left = Some((trf!("whereti {version} is out · Get the latest version", version = o.version), p.accent));
                 update_link = true;
             }
         }
-        if let Some((msg, at)) = &self.message {
-            if at.elapsed() < Duration::from_secs(8) {
-                left = Some((msg.clone(), p.warn));
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-            }
+        if let Some(msg) = self.shown_message() {
+            left = Some((msg.to_string(), p.warn));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         if left.is_none() && self.offline.is_none() && self.page == Page::Search {
             let ms = format!("{:.0} ms", self.round_trip.as_secs_f64() * 1000.0);
@@ -2465,6 +2544,7 @@ impl eframe::App for WheretiApp {
         }
         self.apply_updates();
         self.take_finished(ctx);
+        self.check_after_menu(ctx);
         // Enter pressed while the search was on its way: done once its rows
         // are here; dropped if the user typed on (or the typing changed nothing)
         if let Some((reveal, target)) = self.pending_open {
@@ -2499,8 +2579,18 @@ impl eframe::App for WheretiApp {
             return;
         }
         // Poll the service only while the window is shown: hidden, the app
-        // must not wake up at all.
-        if self.visible {
+        // must not wake up at all. Minimized is as good as hidden (and a
+        // focused search box would go on blinking its cursor).
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized != self.minimized {
+            self.minimized = minimized;
+            if !minimized {
+                self.focus_search |= self.page == Page::Search;
+            } else if let Some(id) = self.search_id {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+        if self.visible && !minimized {
             if self.last_status_ask.elapsed() >= STATUS_EVERY {
                 self.searcher.ask_status();
                 self.last_status_ask = Instant::now();
@@ -3029,7 +3119,7 @@ impl WheretiApp {
                         ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(tr(
-                                "Enter opens · Ctrl+Enter shows in Explorer · F2 renames · Delete moves to the Recycle Bin · Ctrl+C copies the file · Ctrl+Shift+C copies its path",
+                                "Enter opens · Ctrl+Enter shows in Explorer · F2 renames · Delete moves to the Recycle Bin · Ctrl+C copies the file · Ctrl+Shift+C copies its path · Ctrl+1 to Ctrl+6 pick the tab",
                             ))
                             .size(13.0)
                             .color(p.text2),

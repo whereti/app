@@ -39,6 +39,8 @@ pub struct FolderState {
     /// The folder could not be read last time.
     pub error: Option<String>,
     pub walking: bool,
+    /// The list was full (`MAX_ENTRIES`) before the folder ended.
+    pub full: bool,
 }
 
 static FOLDERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -223,8 +225,8 @@ fn walk_all(folders: &[String]) {
         let result = walk(Path::new(folder), &mut all);
         let files = all[before..].iter().filter(|e| !e.is_dir).count() as u64;
         match result {
-            Ok(()) => set_state(folder, |s| {
-                *s = FolderState { files, error: None, walking: false };
+            Ok(full) => set_state(folder, |s| {
+                *s = FolderState { files, error: None, walking: false, full };
             }),
             Err(e) => {
                 // unreachable now (NAS asleep, VPN off): keep what was known
@@ -270,7 +272,8 @@ fn share_gone(e: &std::io::Error, root_readable: impl FnOnce() -> bool) -> bool 
     !matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) && !root_readable()
 }
 
-fn walk(root: &Path, out: &mut Vec<Entry>) -> Result<(), String> {
+/// Adds everything below `root`; `true`: the list was full before the end.
+fn walk(root: &Path, out: &mut Vec<Entry>) -> Result<bool, String> {
     std::fs::read_dir(root).map_err(|e| e.to_string())?;
     let root_readable = || std::fs::read_dir(root).is_ok();
     let mut stack = vec![root.to_path_buf()];
@@ -289,7 +292,7 @@ fn walk(root: &Path, out: &mut Vec<Entry>) -> Result<(), String> {
                 Err(_) => break,
             };
             if out.len() >= MAX_ENTRIES {
-                return Ok(());
+                return Ok(true);
             }
             let Ok(meta) = item.metadata() else { continue };
             // links can loop; they are walked where they point
@@ -316,7 +319,7 @@ fn walk(root: &Path, out: &mut Vec<Entry>) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Written line by line (no second copy of the list in memory), to a

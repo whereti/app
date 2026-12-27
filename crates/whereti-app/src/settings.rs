@@ -337,7 +337,7 @@ fn general(app: &mut WheretiApp, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Con
             ui,
             p,
             tr("Check for updates"),
-            tr("Once a day, whereti asks whereti.com if there is a new version. Only its version number is sent."),
+            tr("Once a day, whereti reads a public file on whereti.com, or on GitHub if the site does not answer. It sends nothing about you or this PC."),
             |ui| {
                 let mut on = app.settings.updates;
                 if toggle(ui, p, &mut on, tr("Check for updates")).clicked() {
@@ -355,10 +355,12 @@ fn walk_line(ui: &mut egui::Ui, p: &Palette, folder: &str, s: &crate::network::F
         trf!("{folder}: looking through it…", folder = folder)
     } else if let Some(e) = &s.error {
         trf!("{folder}: not reachable ({error})", folder = folder, error = e)
+    } else if s.full {
+        crate::trn!("{folder}: {n} file, not all: the list of network files is full|{folder}: {n} files, not all: the list of network files is full", s.files, folder = folder)
     } else {
         crate::trn!("{folder}: {n} file|{folder}: {n} files", s.files, folder = folder)
     };
-    let color = if s.error.is_some() { p.warn } else { p.text3 };
+    let color = if s.error.is_some() || s.full { p.warn } else { p.text3 };
     ui.label(egui::RichText::new(text).size(12.0).color(color));
 }
 

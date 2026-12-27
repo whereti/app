@@ -127,19 +127,27 @@ unsafe extern "system" fn menu_subclass(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Shows the real Explorer context menu for `path` at the mouse position
-/// (Open with, Send to, Copy, Properties, and items other programs add).
-pub fn context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
+/// Shows the real Explorer context menu for `path` (Open with, Send to,
+/// Copy, Properties, and items other programs add), at `at` (pixels in the
+/// window: opened from the keyboard) or at the mouse. Returns whether a
+/// command was chosen.
+pub fn context_menu(hwnd: HWND, path: &str, at: Option<(i32, i32)>) -> Result<bool, String> {
     const FIRST_ID: u32 = 1;
     let item = shell_item(path)?;
     // SAFETY: COM and menu calls on the UI thread; every handle is released below.
     unsafe {
         let cm: IContextMenu = item.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject).map_err(|e| e.message())?;
         let menu = CreatePopupMenu().map_err(|e| e.message())?;
-        let shown = (|| -> Result<(), String> {
+        let shown = (|| -> Result<bool, String> {
             cm.QueryContextMenu(menu, 0, FIRST_ID, 0x7FFF, CMF_NORMAL).ok().map_err(|e| e.message())?;
             let mut pt = POINT::default();
-            GetCursorPos(&mut pt).map_err(|e| e.message())?;
+            match at {
+                Some((x, y)) => {
+                    pt = POINT { x, y };
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                }
+                None => GetCursorPos(&mut pt).map_err(|e| e.message())?,
+            }
             let _ = SetForegroundWindow(hwnd);
             ACTIVE_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
             let _ = SetWindowSubclass(hwnd, Some(menu_subclass), 0x5748, 0);
@@ -160,8 +168,9 @@ pub fn context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
                 };
                 cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)
                     .map_err(|e| e.message())?;
+                return Ok(true);
             }
-            Ok(())
+            Ok(false)
         })();
         let _ = DestroyMenu(menu);
         shown
