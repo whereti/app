@@ -98,10 +98,13 @@ pub(crate) fn spawn(
 
     let token = if restricted { Some(restricted_token()?) } else { None };
     // a restricted token without the logon session (the service's) cannot
-    // open the window station it would inherit: it gets one of its own
+    // open the window station it would inherit: it gets one of its own. A
+    // user's gets a desktop of its own, where it sees no window and nothing
+    // of the screen (without one, it still runs, on the user's)
     let mut desktop: Option<Vec<u16>> = match &token {
-        Some((_, logon)) if !*logon || OWN_DESKTOP.load(std::sync::atomic::Ordering::Relaxed) => Some(worker_desktop(*logon)?),
-        _ => None,
+        Some((_, logon)) if !*logon || OWN_DESKTOP.load(std::sync::atomic::Ordering::Relaxed) => Some(worker_desktop(*logon, false)?),
+        Some(_) => worker_desktop(true, true).ok(),
+        None => None,
     };
 
     let mut cmd: Vec<u16> = Vec::new();
@@ -345,7 +348,9 @@ const DESKTOP_AGAIN: Duration = Duration::from_secs(600);
 /// process and kept while it runs: only its user, SYSTEM and RESTRICTED may
 /// use them. (user32, which Windows' PDF renderer loads, needs a desktop.)
 /// `logon`: the restricted token keeps the logon session (a user's).
-fn worker_desktop(logon: bool) -> io::Result<Vec<u16>> {
+/// `here`: only a desktop, in the window station of this process, which a
+/// program with windows of its own must not leave even for a moment.
+fn worker_desktop(logon: bool, here: bool) -> io::Result<Vec<u16>> {
     static MADE: std::sync::Mutex<Option<Result<String, (std::time::Instant, String)>>> = std::sync::Mutex::new(None);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     match made.as_ref() {
@@ -353,7 +358,7 @@ fn worker_desktop(logon: bool) -> io::Result<Vec<u16>> {
         Some(Err((at, e))) if at.elapsed() < DESKTOP_AGAIN => return Err(io::Error::other(e.clone())),
         _ => {}
     }
-    let result = make_worker_desktop(logon);
+    let result = make_worker_desktop(logon, here);
     *made = Some(match &result {
         Ok(name) => Ok(name.clone()),
         Err(e) => Err((std::time::Instant::now(), e.to_string())),
@@ -362,7 +367,7 @@ fn worker_desktop(logon: bool) -> io::Result<Vec<u16>> {
 }
 
 /// Makes the window station and desktop of `worker_desktop`; their name.
-fn make_worker_desktop(logon: bool) -> io::Result<String> {
+fn make_worker_desktop(logon: bool, here: bool) -> io::Result<String> {
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseWindowStation, CreateDesktopW, CreateWindowStationW, GetProcessWindowStation, GetUserObjectInformationW, SetProcessWindowStation,
         HWINSTA, UOI_NAME,
@@ -406,6 +411,26 @@ fn make_worker_desktop(logon: bool) -> io::Result<String> {
     }
     let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: psd, bInheritHandle: 0 };
     let own: Vec<u16> = format!("whereti-reader-{}", std::process::id()).encode_utf16().chain([0]).collect();
+    let name_of = |ws: HWINSTA| -> io::Result<String> {
+        let mut name = [0u16; 256];
+        let mut needed = 0u32;
+        // SAFETY: a window station handle and a buffer of the size given.
+        if unsafe { GetUserObjectInformationW(ws, UOI_NAME, name.as_mut_ptr().cast(), (name.len() * 2) as u32, &mut needed) } == 0 {
+            return Err(os_error("window station name"));
+        }
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        Ok(String::from_utf16_lossy(&name[..len]))
+    };
+    if here {
+        // SAFETY: a NUL-terminated name and valid attributes; the handle is
+        // kept open, so the desktop lives as long as we do.
+        let station = name_of(unsafe { GetProcessWindowStation() })?;
+        let d = unsafe { CreateDesktopW(own.as_ptr(), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, &sa) };
+        if d.is_null() {
+            return Err(os_error("desktop"));
+        }
+        return Ok(format!("{station}\\{}", String::from_utf16_lossy(&own[..own.len() - 1])));
+    }
     // Only a window station made here has our descriptor. No name: Windows
     // names it after the logon session (a name of our own needs more rights
     // as a user). A service's logon session has one already: then a name of
@@ -435,11 +460,7 @@ fn make_worker_desktop(logon: bool) -> io::Result<String> {
     // Once made, the handles stay open (never closed) so the window station
     // and desktop live as long as we do.
     let station_name = unsafe {
-        let mut name = [0u16; 256];
-        let mut needed = 0u32;
-        if GetUserObjectInformationW(ws, UOI_NAME, name.as_mut_ptr().cast(), (name.len() * 2) as u32, &mut needed) == 0 {
-            return Err(os_error("window station name"));
-        }
+        let name = name_of(ws)?;
         let ours = GetProcessWindowStation();
         if SetProcessWindowStation(ws) == 0 {
             return Err(os_error("switch window station"));
@@ -450,8 +471,7 @@ fn make_worker_desktop(logon: bool) -> io::Result<String> {
         if d.is_null() {
             return Err(made_err);
         }
-        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        String::from_utf16_lossy(&name[..len])
+        name
     };
     std::mem::forget(station);
     Ok(format!("{station_name}\\{}", String::from_utf16_lossy(&desk[..desk.len() - 1])))

@@ -33,6 +33,16 @@ pub fn stop_on_panic() {
     }));
 }
 
+/// From here on DLLs are looked for only beside the program and in
+/// System32, never along PATH: a folder on it that anyone may write to
+/// would otherwise put code into the service. Called once, at the start of
+/// the `main` of what the service runs.
+pub fn only_our_dlls() {
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
+    // SAFETY: a plain call; refused only on a Windows without it.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+}
+
 /// Runs `work`; `None` if it panicked. Only for work that keeps to its own
 /// data (a parser on bytes), on this thread: a thread it starts is not
 /// guarded.

@@ -35,6 +35,7 @@ define_windows_service!(ffi_service_main, service_main);
 fn main() {
     // a panic stops the program at once, except in a guarded parser
     whereti_guard::stop_on_panic();
+    whereti_guard::only_our_dlls();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("run") => service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| e.to_string()),
@@ -128,15 +129,34 @@ fn serve(set: &dyn Fn(ServiceState, ServiceControlAccept, u64), stop_rx: mpsc::R
         let engine = engine.clone();
         Arc::new(move |req, caller| engine.handle(req, caller))
     };
-    let server = match whereti_ipc::Server::start(pipe_handler) {
-        Ok(s) => s,
-        Err(e) => {
-            engine.log(format!("cannot open {}: {e}", whereti_ipc::PIPE_NAME));
+    set(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN, 0);
+    // The name may be taken: by a whereti still stopping, or by another
+    // program. Giving up would leave the PC without its search until the
+    // next restart; it is tried until it is free again.
+    let mut said = false;
+    let server = loop {
+        match whereti_ipc::Server::start(pipe_handler.clone()) {
+            Ok(s) => {
+                if said {
+                    engine.log(format!("{} is free again: serving searches", whereti_ipc::PIPE_NAME));
+                }
+                break s;
+            }
+            Err(e) => {
+                if !said {
+                    said = true;
+                    let by = whereti_ipc::taken_by().map_or(String::new(), |pid| format!(" (process {pid} has it)"));
+                    engine.log(format!("cannot open {}: {e}{by}; tried again until it can", whereti_ipc::PIPE_NAME));
+                }
+            }
+        }
+        if !matches!(stop_rx.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            set(ServiceState::StopPending, ServiceControlAccept::empty(), 20);
             engine.stop();
-            return Err(e.to_string());
+            set(ServiceState::Stopped, ServiceControlAccept::empty(), 0);
+            return Ok(());
         }
     };
-    set(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN, 0);
 
     let _ = stop_rx.recv();
     set(ServiceState::StopPending, ServiceControlAccept::empty(), 20);

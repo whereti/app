@@ -44,6 +44,10 @@ pub fn ensure_data_dir() -> io::Result<PathBuf> {
 fn ensure_dir_at(dir: PathBuf) -> io::Result<PathBuf> {
     if let Ok(meta) = std::fs::symlink_metadata(&dir) {
         if is_ours(&dir, &meta) {
+            // ours by its owner, but made by something else (a program run
+            // as administrator), it would let every user read the index
+            static CLOSED: std::sync::Once = std::sync::Once::new();
+            CLOSED.call_once(|| close_to_users(&dir));
             return Ok(dir);
         }
         let link = meta.file_type().is_symlink() || is_reparse(&meta);
@@ -60,7 +64,7 @@ fn ensure_dir_at(dir: PathBuf) -> io::Result<PathBuf> {
             return Err(io::Error::other(format!("{} is not whereti's and cannot be removed: {e}", dir.display())));
         }
     }
-    let sddl: Vec<u16> = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = OURS_ONLY.encode_utf16().chain([0]).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: valid SDDL; sd freed below.
     if unsafe {
@@ -82,6 +86,37 @@ fn ensure_dir_at(dir: PathBuf) -> io::Result<PathBuf> {
         return Err(io::Error::other(format!("{} cannot be made: {err}", dir.display())));
     }
     Ok(dir)
+}
+
+/// SYSTEM and Administrators, nobody else, here and in everything inside.
+const OURS_ONLY: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Sets the permissions a new data folder gets on one that is there.
+fn close_to_users(dir: &std::path::Path) {
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+    let sddl: Vec<u16> = OURS_ONLY.encode_utf16().chain([0]).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid SDDL; sd freed below, after its DACL was used.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            return;
+        }
+        let (mut present, mut dacl, mut defaulted) = (0, std::ptr::null_mut::<ACL>(), 0);
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) != 0 && present != 0 {
+            let wide = dir.as_os_str().encode_wide_nul();
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            );
+        }
+        LocalFree(sd);
+    }
 }
 
 fn is_reparse(meta: &std::fs::Metadata) -> bool {

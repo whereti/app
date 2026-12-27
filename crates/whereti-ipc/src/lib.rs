@@ -696,7 +696,8 @@ impl Server {
     /// `start_named`, letting go of clients idle for `idle`.
     fn start_with_idle(name: &str, handler: Handler, idle: Duration) -> io::Result<Server> {
         let stop = Arc::new(AtomicBool::new(false));
-        // Create the first instance now, so start() fails if the name is taken.
+        // Create the first instance now, so start() fails if the name is taken
+        // (`taken_by` says by whom).
         let first = create_instance(name, true)?;
         let (stop2, name2) = (stop.clone(), name.to_string());
         let thread = std::thread::Builder::new()
@@ -724,6 +725,19 @@ impl Server {
         }
         let _ = t.join();
     }
+}
+
+/// The process that serves `PIPE_NAME` when it is not the service: a
+/// program that took the name while the service was not running.
+pub fn taken_by() -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    // (identification only: that program must not act as the service)
+    const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+    let pipe = OpenOptions::new().access_mode(0).security_qos_flags(SECURITY_IDENTIFICATION).open(PIPE_NAME).ok()?;
+    let mut pid = 0u32;
+    // SAFETY: an open pipe handle and an out-pointer.
+    (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as _, &mut pid) } != 0).then_some(pid)
 }
 
 /// One connected client, as the accept loop and the watchdog see it.
@@ -779,6 +793,20 @@ fn accept_loop(name: &str, mut instance: OwnedHandle, handler: Handler, stop: Ar
         let (slots, stop) = (slots.clone(), stop.clone());
         let _ = std::thread::Builder::new().name("pipe-watchdog".into()).spawn(move || watchdog(slots, stop, idle));
     }
+    // The next instance is made while the last one is still there: were
+    // there none for a moment, another program could take the name, with its
+    // own permissions, and the service would be out of reach.
+    let next_instance = || loop {
+        match create_instance(name, false) {
+            Ok(h) => return Some(h),
+            Err(_) if stop.load(Ordering::SeqCst) => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let disconnect = |h: &OwnedHandle| {
+        // SAFETY: an instance of ours.
+        unsafe { windows_sys::Win32::System::Pipes::DisconnectNamedPipe(std::os::windows::io::AsRawHandle::as_raw_handle(h) as _) };
+    };
     loop {
         let raw = std::os::windows::io::AsRawHandle::as_raw_handle(&instance);
         // SAFETY: valid pipe handle; synchronous call.
@@ -787,7 +815,13 @@ fn accept_loop(name: &str, mut instance: OwnedHandle, handler: Handler, stop: Ar
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        if connected {
+        if !connected {
+            // the client left already: the same instance for the next one
+            disconnect(&instance);
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        {
             // at most MAX_CLIENTS at once: the next one waits its turn (idle
             // ones are let go by the watchdog)
             while live(&slots) >= MAX_CLIENTS && !stop.load(Ordering::SeqCst) {
@@ -802,35 +836,21 @@ fn accept_loop(name: &str, mut instance: OwnedHandle, handler: Handler, stop: Ar
                 lock(&slots).iter().filter(|s| !s.thread.is_finished() && lock(&s.state.user).as_ref() == Some(me)).count()
             });
             if theirs >= MAX_PER_USER {
-                // SAFETY: the connected instance; the handle is dropped below.
-                unsafe { windows_sys::Win32::System::Pipes::DisconnectNamedPipe(raw as _) };
-                drop(instance);
-                instance = loop {
-                    match create_instance(name, false) {
-                        Ok(h) => break h,
-                        Err(_) if stop.load(Ordering::SeqCst) => return,
-                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
-                    }
-                };
+                disconnect(&instance);
                 continue;
             }
+            // A fresh instance for the next client, then this one is served.
+            let Some(next) = next_instance() else { return };
+            let client = std::mem::replace(&mut instance, next);
             let state = Arc::new(ClientState { user: Mutex::new(me), ..ClientState::default() });
             let spawned = std::thread::Builder::new().name("pipe-client".into()).spawn({
                 let (handler, state, slots) = (handler.clone(), state.clone(), slots.clone());
-                move || serve_client(instance, handler, &state, &slots)
+                move || serve_client(client, handler, &state, &slots)
             });
             if let Ok(thread) = spawned {
                 lock(&slots).push(Slot { thread, state });
             }
         }
-        // A fresh instance for the next client.
-        instance = loop {
-            match create_instance(name, false) {
-                Ok(h) => break h,
-                Err(_) if stop.load(Ordering::SeqCst) => return,
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
-        };
     }
 }
 
@@ -863,7 +883,9 @@ fn serve_client(handle: OwnedHandle, handler: Handler, state: &ClientState, slot
         if first {
             // one account cannot take every connection
             first = false;
-            let me = caller.user();
+            // (a client that does not say who it is still counts for the
+            // account its process runs as)
+            let me = caller.user().or_else(|| lock(&state.user).clone());
             *lock(&state.user) = me.clone();
             let others = lock(slots)
                 .iter()

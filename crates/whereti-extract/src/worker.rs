@@ -625,6 +625,8 @@ static CHECKED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// How long a probe that failed stands before the worker is probed again.
 const PROBE_AGAIN: Duration = Duration::from_secs(600);
+/// The same for one that could do less with the restricted token.
+const PROBE_LESS_AGAIN: Duration = Duration::from_secs(6 * 3600);
 
 /// `restricted_works`, and what was found, for the log. `wait`: for the
 /// check (else, while it runs, what is used meanwhile). Nobody waits for
@@ -699,15 +701,23 @@ fn probe_sandbox(exe: &Path) -> (bool, String, Option<std::time::Instant>) {
         }
     };
     let can = |answer: &str| -> Vec<String> { answer.split_whitespace().filter(|w| w.ends_with("=1")).map(String::from).collect() };
-    let again = Some(std::time::Instant::now() + PROBE_AGAIN);
-    match probe(true) {
+    // one failure may be the moment's (an antivirus looking at the program,
+    // memory short): asked twice before anything is decided
+    let with = probe(true).or_else(|e| if e.1 { Err(e) } else { probe(true) });
+    let again = |after: Duration| Some(std::time::Instant::now() + after);
+    match with {
         // a busy machine (a boot): no verdict, the restricted token until the next probe
-        Err((e, true)) => (true, format!("restricted token: yes, not checked ({e}; checked again later)"), again),
-        Err((e, _)) => (false, format!("restricted token: no ({e}; checked again later)"), again),
+        Err((e, true)) => (true, format!("restricted token: yes, not checked ({e}; checked again later)"), again(PROBE_AGAIN)),
+        // given up only for a worker that does run without it
+        Err((e, _)) => match probe(false) {
+            Ok(_) => (false, format!("restricted token: no ({e}; checked again later)"), again(PROBE_AGAIN)),
+            Err((other, _)) => (true, format!("restricted token: yes ({e}; without it: {other}; checked again later)"), again(PROBE_AGAIN)),
+        },
         Ok(with) if can(&with).len() >= 3 => (true, format!("restricted token: yes ({with})"), None),
         Ok(with) => match probe(false) {
+            // less with it than without: until Windows can do it with it too
             Ok(without) if !can(&without).iter().all(|w| can(&with).contains(w)) => {
-                (false, format!("restricted token: no ({with}; without it: {without})"), None)
+                (false, format!("restricted token: no ({with}; without it: {without}; checked again later)"), again(PROBE_LESS_AGAIN))
             }
             _ => (true, format!("restricted token: yes ({with})"), None),
         },
@@ -1019,6 +1029,11 @@ pub fn open_real(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    // a link is not even followed: it could lead the service to a server of
+    // someone's choosing (a folder on the way is checked below)
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} is a link: not read", path.display())));
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_ALL)
@@ -1183,6 +1198,27 @@ impl Job {
             if ok == 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // nothing of the user's session: not the clipboard, not other
+            // programs' windows, no other desktop, no shutting down
+            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
+                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                    | JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                    | JOB_OBJECT_UILIMIT_DESKTOP
+                    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                    | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+            };
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectBasicUIRestrictions,
+                &ui as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            );
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(job)
         }
     }
@@ -1278,19 +1314,20 @@ mod tests {
         let (ok, report) = sandbox_check(&missing, false);
         assert!(ok && report.contains("being checked"), "{report}");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-        // the worker cannot start: not with the restricted token, for a while
+        // the worker cannot start, with the restricted token or without it:
+        // no reason to do without it
         let (ok, report) = sandbox_check(&missing, true);
-        assert!(!ok && report.contains("checked again later"), "{report}");
+        assert!(ok && report.contains("checked again later"), "{report}");
         assert_eq!(sandbox_check(&missing, false), (ok, report));
         // once that while is over, probed again, the last verdict meanwhile
         {
             let mut checks = CHECKS.lock().unwrap();
             let (_, check) = checks.iter_mut().find(|(p, _)| *p == missing).unwrap();
-            let Check::Done { again, .. } = check else { panic!("not done") };
-            *again = Some(Instant::now());
+            let Check::Done { ok, again, .. } = check else { panic!("not done") };
+            (*ok, *again) = (false, Some(Instant::now()));
         }
         let (ok, report) = sandbox_check(&missing, false);
         assert!(!ok && report.contains("being checked"), "{report}");
-        assert!(!sandbox_check(&missing, true).0);
+        assert!(sandbox_check(&missing, true).0);
     }
 }
