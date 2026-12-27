@@ -127,6 +127,8 @@ pub struct Content {
     /// Keys in the index with the size and date indexed, as of the last
     /// round (to notice deletions and real changes).
     known_keys: RwLock<HashMap<u64, (u64, u32)>>,
+    /// Of those, the ones whose text could not be read.
+    unread: RwLock<HashSet<u64>>,
     exts: HashSet<&'static str>,
     /// Recent hints from the user sessions: (when, busy, away).
     hints: Mutex<Vec<(Instant, bool, bool)>>,
@@ -266,6 +268,7 @@ impl Content {
             stop: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             known_keys: RwLock::new(known),
+            unread: RwLock::default(),
             exts: whereti_extract::extensions().into_iter().collect(),
             hints: Mutex::new(Vec::new()),
             ocr_languages: Mutex::new(load_ocr_languages()),
@@ -867,6 +870,7 @@ impl Content {
             }
         };
         *self.known_keys.write() = known_sizes(&known);
+        *self.unread.write() = unread_keys(&known);
         // Once, when OCR arrives: documents that gave no text before (scanned
         // PDFs) are read again. Forgetting them makes the next round redo them.
         let ocr_marker = self.dir.join("ocr-1");
@@ -990,6 +994,7 @@ impl Content {
                 let mut sizes = known_sizes(&known);
                 sizes.extend(known_sizes(&forgotten));
                 *self.known_keys.write() = sizes;
+                *self.unread.write() = unread_keys(&known);
             }
             // Wait for the next check.
             let mut wake = self.wake.lock();
@@ -1851,12 +1856,24 @@ impl Content {
 
     /// The live entries whose properties satisfy `clauses` (props.rs).
     pub fn entries_with_props(&self, idx: &NameIndex, clauses: &[Clause]) -> Vec<u32> {
-        let keys = self.props.lock().keys_matching(clauses);
+        // `unread:` is about the content index, not a property of the file
+        let is_unread = |t: &Term| matches!(t, Term::Prop(whereti_query::Prop::Unread));
+        let (unread, others): (Vec<Clause>, Vec<Clause>) = clauses.iter().cloned().partition(|c| c.any_of.iter().any(is_unread));
+        let mut keys: Vec<u64> = match (others.is_empty(), unread.iter().any(|c| !c.negated)) {
+            (true, true) => self.unread.read().iter().copied().collect(),
+            _ => self.props.lock().keys_matching(&others),
+        };
+        if !unread.is_empty() {
+            let list = self.unread.read();
+            keys.retain(|k| unread.iter().all(|c| list.contains(k) != c.negated));
+        }
         keys.into_iter()
             .filter_map(|k| {
                 let (letter, record) = split_key(k);
                 idx.volume_by_id(letter).and_then(|v| idx.live_entry_of(v, record))
             })
+            // (a picture without text it could read is no document)
+            .filter(|&e| unread.iter().all(|c| c.negated) || !is_picture(idx.name(e)))
             .collect()
     }
 }
@@ -2671,6 +2688,11 @@ fn document_counts(known: &HashMap<u64, Indexed>, not_documents: &HashSet<u64>) 
     (files, failed)
 }
 
+/// The documents whose text could not be read.
+fn unread_keys(known: &HashMap<u64, Indexed>) -> HashSet<u64> {
+    known.iter().filter(|(_, i)| matches!(i.status, Status::Failed | Status::Protected | Status::TooLarge)).map(|(k, _)| *k).collect()
+}
+
 /// Size and date of each indexed file, by key.
 fn known_sizes(known: &HashMap<u64, Indexed>) -> HashMap<u64, (u64, u32)> {
     known.iter().map(|(k, i)| (*k, (i.size, i.modified))).collect()
@@ -3008,6 +3030,17 @@ mod tests {
         assert!(find(&idx, &AwayCaller::new(&NotSecrets, true)).is_empty(), "not for a standard account");
         // back, as F: this time: the same documents
         idx.set_letter(0, 'F');
+        // unread: the documents whose text could not be read (not a picture)
+        let unread = |q: &str| {
+            let (clauses, _) = crate::props::split(&parse(q, &ctx));
+            content.entries_with_props(&idx, &clauses).into_iter().map(|e| idx.name(e).to_string()).collect::<Vec<_>>()
+        };
+        assert!(unread("unread:").is_empty());
+        let file = |status| Indexed { size: 100, modified: 1, status };
+        let known = HashMap::from([(key('E', 100), file(Status::Protected)), (key('E', 101), file(Status::Failed))]);
+        *content.unread.write() = unread_keys(&known);
+        assert_eq!(unread("unread:"), ["contract.pdf"]);
+        assert!(unread("unread: author:ana").is_empty());
         assert_eq!(find(&idx, &AwayCaller::new(&whereti_ipc::Trusted, false)).len(), 2);
         drop(content);
         let _ = std::fs::remove_dir_all(&dir);

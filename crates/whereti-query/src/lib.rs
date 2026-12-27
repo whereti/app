@@ -101,6 +101,9 @@ pub enum Prop {
     Artist(String),
     Album(String),
     Author(String),
+    /// `unread:` a document whose text could not be read (damaged,
+    /// protected by a password, too large).
+    Unread,
 }
 
 /// Terms joined by OR, optionally negated.
@@ -273,7 +276,7 @@ fn negates(text: &str) -> bool {
 const FUNCTIONS: &[&str] = &[
     "ext", "path", "size", "dm", "datemodified", "regex", "c", "content", "contains", "loc", "location", "place",
     "taken", "dt", "datetaken", "width", "height", "duration", "length", "camera", "artist", "album", "author",
-    "mine", "dupe", "dupes", "duplicate", "duplicates", "folder", "file",
+    "mine", "dupe", "dupes", "duplicate", "duplicates", "folder", "file", "unread",
 ];
 
 /// Something in a search that looks like a command and was searched as
@@ -429,6 +432,7 @@ fn parse_function(prefix: &str, value: &str, quoted: bool, ctx: &DateCtx) -> Opt
         "album" if !value.is_empty() => Some(Term::Prop(Prop::Album(fold(value)))),
         "author" if !value.is_empty() => Some(Term::Prop(Prop::Author(fold(value)))),
         "mine" if value.is_empty() => Some(Term::Mine),
+        "unread" if value.is_empty() => Some(Term::Prop(Prop::Unread)),
         "dupe" | "dupes" | "duplicate" | "duplicates" if value.is_empty() => Some(Term::Dupe),
         "folder" | "file" => {
             let kind = if prefix == "folder" { Term::FoldersOnly } else { Term::FilesOnly };

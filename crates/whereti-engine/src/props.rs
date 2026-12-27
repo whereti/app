@@ -544,6 +544,8 @@ impl Props {
             Prop::Artist(v) => has(&self.artist, v),
             Prop::Album(v) => has(&self.album, v),
             Prop::Author(v) => has(&self.author, v),
+            // not a property of the file: answered in Content
+            Prop::Unread => false,
         }
     }
 

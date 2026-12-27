@@ -77,6 +77,44 @@ pub fn open_and_wait(path: &str) -> Result<(), String> {
     }
 }
 
+/// Starts whereti's service again: `whereti-service start`, as administrator
+/// (Windows asks). Waits for it; called off the window's thread.
+pub fn start_service() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    // the installed one: the service Windows knows runs from there
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("whereti-service.exe");
+    if !exe.is_file() {
+        return Err(crate::i18n::tr("whereti's service is missing. Install whereti again: your settings and index are kept.").to_string());
+    }
+    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide("start"));
+    // SAFETY: zeroed struct with its size set; the strings outlive the call.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = args.as_ptr();
+    info.nShow = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let failed = || crate::i18n::tr("The service could not be started. Restart the PC, or install whereti again: your settings and index are kept.").to_string();
+    // SAFETY: a valid struct; the process handle is closed below.
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 {
+            // the user said no: nothing to report
+            return if GetLastError() == ERROR_CANCELLED { Ok(()) } else { Err(failed()) };
+        }
+        if info.hProcess.is_null() {
+            return Ok(());
+        }
+        WaitForSingleObject(info.hProcess, 60_000);
+        let mut code = 1u32;
+        let read = GetExitCodeProcess(info.hProcess, &mut code) != 0;
+        CloseHandle(info.hProcess);
+        if read && code == 0 { Ok(()) } else { Err(failed()) }
+    }
+}
+
 /// Opens Explorer with the item selected.
 pub fn reveal(path: &str) -> Result<(), String> {
     std::process::Command::new("explorer.exe")

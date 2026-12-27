@@ -147,7 +147,7 @@ pub struct WheretiApp {
     typed_since_shown: bool,
     /// A file on a drive without a Recycle Bin, waiting for "Delete
     /// permanently?".
-    confirm_delete: Option<String>,
+    confirm_delete: Option<Vec<String>>,
     /// PageUp/PageDown in the Images grid: tiles on one screen.
     grid_page: usize,
     /// Called from an Open/Save window: Enter moves it to the result's folder.
@@ -171,6 +171,11 @@ pub struct WheretiApp {
     config_asked: bool,
     recent_mode: bool,
     selected: usize,
+    /// Several results chosen together (Shift+arrows, Ctrl+click,
+    /// Shift+click), `selected` among them; empty when it is alone.
+    picked: std::collections::BTreeSet<usize>,
+    /// Where a range chosen with Shift starts.
+    anchor: usize,
     scroll_to_selected: bool,
     scroll_offset: f32,
     view_height: f32,
@@ -179,7 +184,9 @@ pub struct WheretiApp {
     selected_rect: Option<Rect>,
     /// Files the Explorer menu was opened for, looked at again a few times:
     /// Delete or Move there takes the row off the list (path, when, tries left).
-    menu_check: Option<(String, Instant, u8)>,
+    menu_check: Option<(Vec<String>, Instant, u8)>,
+    /// "Start it" was pressed: Windows asks, or the service is starting.
+    starting_service: bool,
     pub(crate) status: Option<StatusReply>,
     /// Content indexing speed, for "~3 min left".
     eta: Eta,
@@ -192,6 +199,8 @@ pub struct WheretiApp {
     search_id: Option<egui::Id>,
     visible: bool,
     minimized: bool,
+    /// The window was maximized last time: again when it is first shown.
+    maximize: bool,
     quitting: bool,
     tz: i32,
     pub(crate) accent: Color32,
@@ -287,10 +296,13 @@ impl WheretiApp {
             config_asked: false,
             recent_mode: true,
             selected: 0,
+            picked: Default::default(),
+            anchor: 0,
             scroll_to_selected: false,
             scroll_offset: 0.0,
             selected_rect: None,
             menu_check: None,
+            starting_service: false,
             view_height: 0.0,
             status: None,
             eta: Eta::default(),
@@ -302,6 +314,7 @@ impl WheretiApp {
             search_id: None,
             visible,
             minimized: false,
+            maximize: false,
             hide_at_start: !visible,
             start_frames: 0,
             start_shown: false,
@@ -421,6 +434,16 @@ impl WheretiApp {
         (!names.is_empty()).then(|| names.join(", "))
     }
 
+    /// Goes to the search page and searches `query`.
+    pub(crate) fn search_for(&mut self, query: &str) {
+        self.query = query.to_string();
+        self.filter = Filter::All;
+        self.history_pos = None;
+        self.page = Page::Search;
+        self.focus_search = true;
+        self.run_search();
+    }
+
     pub(crate) fn run_search(&mut self) {
         self.generation += 1;
         self.typed_at = Instant::now();
@@ -451,7 +474,6 @@ impl WheretiApp {
             ctx.request_repaint();
             return;
         };
-        self.hwnd = Some(hwnd);
         crate::win::cloak(hwnd, true);
         self.start_frames += 1;
         if crate::win::is_shown(hwnd) {
@@ -489,6 +511,9 @@ impl WheretiApp {
         }
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        if std::mem::take(&mut self.maximize) {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.visible = true;
         self.focus_search = true;
@@ -576,6 +601,7 @@ impl WheretiApp {
 
     fn hide(&mut self, ctx: &egui::Context) {
         self.remember_search();
+        self.remember_place();
         self.file_dialog = None;
         self.pending_open = None;
         // the window closed on the welcome page: it was seen
@@ -638,6 +664,8 @@ impl WheretiApp {
                     self.round_trip = round_trip;
                     self.warnings = reply.warnings.iter().map(|w| service_text(w)).collect();
                     self.selected = 0;
+                    self.picked.clear();
+                    self.anchor = 0;
                     self.scroll_offset = 0.0;
                     self.scroll_to_selected = true;
                 }
@@ -683,6 +711,7 @@ impl WheretiApp {
                         if self.selected >= at && self.selected + n < self.rows.len() {
                             self.selected += n;
                         }
+                        self.shift_picked(at, n);
                         for s in [&mut self.content_start, &mut self.meaning_start].into_iter().flatten() {
                             *s += n;
                         }
@@ -735,6 +764,7 @@ impl WheretiApp {
                         if self.selected >= at && self.selected + n < self.rows.len() {
                             self.selected += n;
                         }
+                        self.shift_picked(at, n);
                     }
                 }
                 Update::Status(s) => {
@@ -806,6 +836,10 @@ impl WheretiApp {
             return;
         }
         let launch = self.is_launch(self.selected);
+        if !self.picked.is_empty() && !reveal && self.file_dialog.is_none() {
+            self.open_picked(ctx);
+            return;
+        }
         // called from an Open/Save window: Enter takes that window to the folder
         if !launch && !reveal && self.file_dialog.is_some() {
             let folder = if row.is_dir { path.clone() } else { path.rsplit_once('\\').map_or(path.clone(), |(f, _)| f.to_string()) };
@@ -862,6 +896,50 @@ impl WheretiApp {
                 self.hide(ctx)
             }
             Err(e) => self.flash(e),
+        }
+    }
+
+    /// Enter on several results: each opens.
+    fn open_picked(&mut self, ctx: &egui::Context) {
+        /// More at once is a slip of the hand, and dozens of programs starting.
+        const MOST: usize = 15;
+        let paths = self.chosen_paths();
+        if paths.len() > MOST {
+            self.flash(trn!("At most {n} file opens at once|At most {n} files open at once", MOST));
+            return;
+        }
+        if let Some(away) = paths.iter().find(|p| crate::away::is_away_path(p)) {
+            self.flash(crate::away::connect_first(away));
+            return;
+        }
+        let mut failed = None;
+        for path in paths {
+            if crate::win::is_network_path(&path) {
+                let generation = self.generation;
+                self.background.run(move || {
+                    let result = shell::open_and_wait(&path);
+                    Finished::Opened { path, generation, result }
+                });
+                continue;
+            }
+            match shell::open(&path) {
+                Ok(()) => crate::usage::record(&path),
+                Err(e) => failed = Some(e),
+            }
+        }
+        match failed {
+            Some(e) => self.flash(e),
+            None => self.hide(ctx),
+        }
+    }
+
+    /// Where the window is, for the next start. Kept while it is an ordinary
+    /// window; maximized is remembered beside that.
+    fn remember_place(&mut self) {
+        let Some(place) = self.hwnd.and_then(|h| crate::win::place(h, self.settings.window)) else { return };
+        if self.settings.window != Some(place) {
+            self.settings.window = Some(place);
+            self.settings.save();
         }
     }
 
@@ -1019,6 +1097,14 @@ impl WheretiApp {
         if pg_up {
             self.selected = self.selected.saturating_sub(page);
         }
+        let moved = down || up || pg_down || pg_up || self.selected != before;
+        if moved && current {
+            if ctx.input(|i| i.modifiers.shift) {
+                self.pick_range();
+            } else {
+                self.pick_one();
+            }
+        }
         if self.selected != before {
             self.scroll_to_selected = true;
         }
@@ -1033,7 +1119,7 @@ impl WheretiApp {
             // at the row, not at the mouse, which can be on another monitor
             let ppp = ctx.pixels_per_point();
             let at = self.selected_rect.map(|r| ((r.left() + 44.0) * ppp, (r.bottom() - 4.0) * ppp)).map(|(x, y)| (x as i32, y as i32));
-            self.explorer_menu(self.selected, at);
+            self.explorer_menu(at);
         }
         if offline {
             // nothing to open on screen
@@ -1047,13 +1133,18 @@ impl WheretiApp {
         }
         if copy && current && !self.is_launch(self.selected) {
             if let Some(row) = self.rows.get(self.selected) {
-                ctx.copy_text(crate::away::with_letter(&row.path).into_owned());
-                self.flash(tr("Path copied"));
+                let _ = row;
+                let paths = self.chosen_paths();
+                let text: Vec<_> = paths.iter().map(|p| crate::away::with_letter(p)).collect();
+                ctx.copy_text(text.join("\r\n"));
+                self.flash(if paths.len() > 1 { trn!("{n} path copied|{n} paths copied", paths.len()) } else { tr("Path copied").to_string() });
             }
         }
         if esc {
             self.pending_open = None;
-            if self.query.is_empty() {
+            if !self.picked.is_empty() {
+                self.pick_one();
+            } else if self.query.is_empty() {
                 self.hide(ctx);
             } else {
                 self.query.clear();
@@ -1095,35 +1186,38 @@ impl WheretiApp {
                 copy,
             )
         });
-        let path = self.rows[self.selected].path.clone();
-        if (copy || rename || delete) && crate::away::is_away_path(&path) {
-            self.flash(crate::away::connect_first(&path));
+        if !(copy || rename || delete) {
             return;
         }
-        if copy || rename || delete {
-            self.remember_search();
+        let path = self.rows[self.selected].path.clone();
+        let paths = self.chosen_paths();
+        if let Some(away) = paths.iter().find(|p| crate::away::is_away_path(p)) {
+            self.flash(crate::away::connect_first(away));
+            return;
         }
+        let network = paths.iter().any(|p| crate::win::is_network_path(p));
+        self.remember_search();
         if copy {
-            if crate::win::is_network_path(&path) {
-                let path = path.clone();
-                self.background.run(move || Finished::Copied(crate::win::copy_file(&path)));
+            if network {
+                let paths = paths.clone();
+                self.background.run(move || Finished::Copied(crate::win::copy_files(&paths)));
             } else {
-                let result = crate::win::copy_file(&path);
+                let result = crate::win::copy_files(&paths);
                 self.copied(result);
             }
         }
-        if rename {
+        if rename && paths.len() == 1 {
             let name = path.rsplit('\\').next().unwrap_or("").to_string();
             if !name.is_empty() && !name.ends_with(':') {
                 let is_dir = self.rows[self.selected].is_dir;
                 self.renaming = Some(Renaming { path, name, is_dir, fresh: true, error: None, busy: false });
             }
         } else if delete {
-            if crate::win::is_network_path(&path) {
+            if network {
                 // no Recycle Bin there: ask first
-                self.confirm_delete = Some(path);
+                self.confirm_delete = Some(paths);
             } else {
-                self.delete_file(&path, false);
+                self.delete_files(paths, false);
             }
         }
     }
@@ -1136,33 +1230,91 @@ impl WheretiApp {
         }
     }
 
-    /// Moves `path` to the Recycle Bin (`permanent`: a drive without one,
-    /// after the user said yes) and takes it off the list.
-    fn delete_file(&mut self, path: &str, permanent: bool) {
+    /// Moves `paths` to the Recycle Bin (`permanent`: a drive without one,
+    /// after the user said yes) and takes them off the list.
+    fn delete_files(&mut self, paths: Vec<String>, permanent: bool) {
         self.focus_search = true;
-        if crate::win::is_network_path(path) {
+        if paths.iter().any(|p| crate::win::is_network_path(p)) {
             // a NAS asleep can take a while to answer: off this thread
-            let path = path.to_string();
-            self.background.run(move || {
-                let result = crate::win::recycle(None, &path, permanent);
-                Finished::Deleted { path, permanent, result }
-            });
+            self.background.run(move || Finished::Deleted { permanent, result: crate::win::recycle(None, &paths, permanent) });
             return;
         }
         let Some(hwnd) = self.hwnd else { return };
-        let result = crate::win::recycle(Some(hwnd), path, permanent);
-        self.deleted(path, permanent, result);
+        let result = crate::win::recycle(Some(hwnd), &paths, permanent);
+        self.deleted(permanent, result);
     }
 
-    /// A deletion finished: the file goes off the list.
-    fn deleted(&mut self, path: &str, permanent: bool, result: Result<bool, String>) {
+    /// A deletion finished: the files gone go off the list.
+    fn deleted(&mut self, permanent: bool, result: Result<Vec<String>, String>) {
         match result {
-            Ok(true) => {
-                self.take_off(path);
-                self.flash(if permanent { tr("Deleted") } else { tr("Moved to the Recycle Bin") });
+            Ok(gone) if gone.is_empty() => {}
+            Ok(gone) => {
+                for path in &gone {
+                    self.take_off(path);
+                }
+                self.flash(match (gone.len(), permanent) {
+                    (1, true) => tr("Deleted").to_string(),
+                    (1, false) => tr("Moved to the Recycle Bin").to_string(),
+                    (n, true) => trn!("{n} file deleted|{n} files deleted", n),
+                    (n, false) => trn!("{n} file moved to the Recycle Bin|{n} files moved to the Recycle Bin", n),
+                });
             }
-            Ok(false) => {}
             Err(e) => self.flash(e),
+        }
+    }
+
+    /// The results chosen: those picked together, else the selected one.
+    /// Never the apps on top, which are not files.
+    fn chosen_paths(&self) -> Vec<String> {
+        let one = std::iter::once(self.selected).filter(|_| self.picked.is_empty());
+        let all = self.picked.iter().copied().chain(one);
+        all.filter(|&i| !self.is_launch(i)).filter_map(|i| self.rows.get(i)).map(|r| r.path.clone()).collect()
+    }
+
+    /// Only the selected result from now on.
+    fn pick_one(&mut self) {
+        self.picked.clear();
+        self.anchor = self.selected;
+    }
+
+    /// Everything between where Shift was first held and the selected result.
+    fn pick_range(&mut self) {
+        let last = self.rows.len().saturating_sub(1);
+        let (from, to) = (self.anchor.min(self.selected), self.anchor.max(self.selected).min(last));
+        let apps = self.launch_items.len();
+        self.picked = (from.max(apps)..=to).collect();
+        if self.picked.len() < 2 {
+            self.picked.clear();
+        }
+    }
+
+    /// Adds the selected result to those chosen, or takes it out.
+    fn pick_toggle(&mut self, before: usize) {
+        if self.is_launch(self.selected) || self.is_launch(before) {
+            return self.pick_one();
+        }
+        if self.picked.is_empty() {
+            self.picked.insert(before);
+        }
+        let i = self.selected;
+        if !self.picked.remove(&i) || self.picked.is_empty() {
+            self.picked.insert(i);
+        } else if let Some(&near) = self.picked.range(..i).next_back().or_else(|| self.picked.iter().next()) {
+            // the one taken out is not the selected one any more
+            self.selected = near;
+        }
+        if self.picked.len() < 2 {
+            self.picked.clear();
+        }
+        self.anchor = self.selected;
+    }
+
+    /// `n` rows came in at `at`: the same files stay chosen.
+    fn shift_picked(&mut self, at: usize, n: usize) {
+        let moved = |i: usize| if i >= at { i + n } else { i };
+        self.anchor = moved(self.anchor);
+        if !self.picked.is_empty() {
+            self.picked = self.picked.iter().map(|&i| moved(i)).collect();
         }
     }
 
@@ -1184,7 +1336,15 @@ impl WheretiApp {
                     }
                 }
                 Finished::Copied(result) => self.copied(result),
-                Finished::Deleted { path, permanent, result } => self.deleted(&path, permanent, result),
+                Finished::Deleted { permanent, result } => self.deleted(permanent, result),
+                Finished::ServiceStarted(result) => {
+                    self.starting_service = false;
+                    match result {
+                        // the next status, in a moment, takes the message away
+                        Ok(()) => self.searcher.ask_status(),
+                        Err(e) => self.flash(e),
+                    }
+                }
                 Finished::Renamed { path, new_path, result } => self.renamed(&path, &new_path, result),
             }
         }
@@ -1192,8 +1352,11 @@ impl WheretiApp {
 
     /// "Delete permanently?" for a file on a drive without a Recycle Bin.
     fn confirm_delete_box(&mut self, ctx: &egui::Context, p: &Palette) {
-        let Some(path) = self.confirm_delete.clone() else { return };
-        let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+        let Some(paths) = self.confirm_delete.clone() else { return };
+        let name = match paths.as_slice() {
+            [one] => one.rsplit('\\').next().unwrap_or(one).to_string(),
+            all => trn!("{n} file|{n} files", all.len()),
+        };
         let (mut yes, mut no) = (false, false);
         let modal = egui::Modal::new(egui::Id::unique("confirm-delete"))
             .frame(
@@ -1233,7 +1396,7 @@ impl WheretiApp {
         }
         if yes {
             self.confirm_delete = None;
-            self.delete_file(&path, true);
+            self.delete_files(paths, true);
         } else if no {
             self.confirm_delete = None;
             self.focus_search = true;
@@ -1298,6 +1461,7 @@ impl WheretiApp {
             self.close_start = None;
         }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.pick_one();
     }
 
     /// The rename box (F2): the name, with the part before the extension
@@ -1590,9 +1754,17 @@ impl WheretiApp {
                 Icon::Plug,
                 p.error,
                 tr("The whereti service is not running"),
-                &trf!("Start it from an Administrator terminal: whereti-service start   ({msg})", msg),
+                &trf!("It keeps the index and answers the searches. Windows asks for permission to start it. ({msg})", msg),
                 &[],
             );
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| {
+                if self.starting_service {
+                    ui.add(egui::Spinner::new().size(18.0).color(p.text3));
+                } else if crate::settings::button(ui, p, tr("Start it"), true).clicked() {
+                    self.starting_service = self.background.run(|| Finished::ServiceStarted(shell::start_service()));
+                }
+            });
             return;
         }
         self.update_banner(ui, p);
@@ -1836,6 +2008,7 @@ impl WheretiApp {
         let snippets = &mut self.snippets;
         let copies = &self.copies;
         let selected = self.selected;
+        let picked = &self.picked;
         let tz = self.tz;
         let now = now_minutes();
         let list_id = ui.scope_id().with("results");
@@ -1880,19 +2053,20 @@ impl WheretiApp {
                     }
                     continue;
                 }
+                let chosen = i == selected || picked.contains(&i);
                 let resp = ui.interact(rect, list_id.with(i), Sense::click_and_drag());
                 // name, then folder: what a screen reader says for the row
                 resp.widget_info(|| {
                     let (folder, name) = row.path.rsplit_once('\\').unwrap_or(("", row.path.as_str()));
                     let folder = crate::away::shown_folder(folder);
-                    egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, i == selected, format!("{name}, {folder}"))
+                    egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, chosen, format!("{name}, {folder}"))
                 });
                 let icon = file_icons.get(ui.ctx(), &row.path, row.is_dir);
                 if content_start.is_some_and(|s| i >= s) {
                     let line = snippets.get(row);
                     let others = copies.get(&row.path).map_or(&[][..], |v| v.as_slice());
                     let hovered = resp.hovered();
-                    paint_content_row(ui, p, rect, row, icon.as_ref(), &line, others, i == selected, hovered, tz, now, &needles);
+                    paint_content_row(ui, p, rect, row, icon.as_ref(), &line, others, chosen, hovered, tz, now, &needles);
                     if hovered && !others.is_empty() {
                         // where the other copies are
                         let folders: Vec<_> =
@@ -1903,7 +2077,7 @@ impl WheretiApp {
                         });
                     }
                 } else {
-                    paint_row(ui, p, rect, row, icon.as_ref(), i == selected, resp.hovered(), tz, now, &needles);
+                    paint_row(ui, p, rect, row, icon.as_ref(), chosen, resp.hovered(), tz, now, &needles);
                 }
                 if resp.drag_started() {
                     dragged = Some(i);
@@ -1929,25 +2103,43 @@ impl WheretiApp {
             self.list_moved = true;
             self.pending_open = None;
         }
-        if let Some((i, open)) = clicked {
+        // a right click or a drag on one of those chosen is for all of them
+        if let Some(i) = menu_for.or(dragged) {
             self.selected = i;
+            if !self.picked.contains(&i) {
+                self.pick_one();
+            }
+        }
+        if let Some((i, open)) = clicked {
+            let before = std::mem::replace(&mut self.selected, i);
+            let keys = ctx.input(|i| i.modifiers);
+            if keys.ctrl {
+                self.pick_toggle(before);
+                self.focus_search = true;
+                return;
+            }
+            if keys.shift {
+                self.pick_range();
+                self.focus_search = true;
+                return;
+            }
+            self.pick_one();
             if open {
                 self.open_selected(ctx, false);
             }
             self.focus_search = true;
         }
         // Drag a result out to Explorer, the desktop, a mail…
-        if let (Some(i), Some(hwnd)) = (dragged, self.hwnd) {
-            self.selected = i;
-            let path = self.rows[i].path.clone();
-            if crate::away::is_away_path(&path) {
-                self.flash(crate::away::connect_first(&path));
+        if let (Some(_), Some(hwnd)) = (dragged, self.hwnd) {
+            let paths = self.chosen_paths();
+            if let Some(away) = paths.iter().find(|p| crate::away::is_away_path(p)) {
+                self.flash(crate::away::connect_first(away));
                 ctx.stop_dragging();
                 return;
             }
             self.remember_search();
-            shell::trace(format!("drag start: {path}"));
-            let result = crate::win::drag_file(hwnd, &path);
+            shell::trace(format!("drag start: {} files", paths.len()));
+            let result = crate::win::drag_files(hwnd, &paths);
             shell::trace(format!("drag end: {result:?}"));
             if let Err(e) = result {
                 self.flash(e);
@@ -1956,25 +2148,27 @@ impl WheretiApp {
             ctx.stop_dragging();
         }
         // Right click: the Explorer menu for that file.
-        if let Some(i) = menu_for {
-            self.selected = i;
-            self.explorer_menu(i, None);
+        if menu_for.is_some() {
+            self.explorer_menu(None);
         }
     }
 
-    /// The Explorer menu for result `i`, at `at` (pixels in the window), or
-    /// at the mouse.
-    fn explorer_menu(&mut self, i: usize, at: Option<(i32, i32)>) {
-        let (Some(hwnd), Some(path)) = (self.hwnd, self.rows.get(i).map(|r| r.path.clone())) else { return };
-        if crate::away::is_away_path(&path) {
-            self.flash(crate::away::connect_first(&path));
+    /// The Explorer menu for the results chosen, at `at` (pixels in the
+    /// window), or at the mouse.
+    fn explorer_menu(&mut self, at: Option<(i32, i32)>) {
+        let (Some(hwnd), paths) = (self.hwnd, self.chosen_paths()) else { return };
+        if paths.is_empty() {
             return;
         }
-        match crate::win::context_menu(hwnd, &path, at) {
-            // it may have deleted or moved the file (a NAS is not asked: it
+        if let Some(away) = paths.iter().find(|p| crate::away::is_away_path(p)) {
+            self.flash(crate::away::connect_first(away));
+            return;
+        }
+        match crate::win::context_menu(hwnd, &paths, at) {
+            // it may have deleted or moved the files (a NAS is not asked: it
             // can take long to answer)
-            Ok(true) if !crate::win::is_network_path(&path) => {
-                self.menu_check = Some((path, Instant::now() + Duration::from_millis(300), 5));
+            Ok(true) if !paths.iter().any(|p| crate::win::is_network_path(p)) => {
+                self.menu_check = Some((paths, Instant::now() + Duration::from_millis(300), 5));
             }
             Ok(_) => {}
             Err(e) => self.flash(e),
@@ -1984,19 +2178,21 @@ impl WheretiApp {
     /// After a command from the Explorer menu: a file that is gone leaves
     /// the list. Explorer can take a moment (it asks first), so a few looks.
     fn check_after_menu(&mut self, ctx: &egui::Context) {
-        let Some((path, at, tries)) = self.menu_check.take() else { return };
+        let Some((mut paths, at, tries)) = self.menu_check.take() else { return };
         let now = Instant::now();
         if now < at {
             ctx.request_repaint_after(at - now);
-            self.menu_check = Some((path, at, tries));
+            self.menu_check = Some((paths, at, tries));
             return;
         }
-        let gone = std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if gone {
-            self.take_off(&path);
-        } else if tries > 1 {
+        let gone = |p: &String| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let off: Vec<String> = paths.extract_if(.., |p| gone(p)).collect();
+        for path in &off {
+            self.take_off(path);
+        }
+        if tries > 1 && !paths.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
-            self.menu_check = Some((path, now + Duration::from_secs(1), tries - 1));
+            self.menu_check = Some((paths, now + Duration::from_secs(1), tries - 1));
         }
     }
 
@@ -2095,6 +2291,7 @@ impl WheretiApp {
         let thumbs = &mut self.thumbs;
         let file_icons = &mut self.file_icons;
         let selected = self.selected;
+        let picked = &self.picked;
         let grid_id = ui.scope_id().with("grid");
         let out = area.show_viewport(ui, |ui, viewport| {
             let (whole, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), total), Sense::hover());
@@ -2125,8 +2322,8 @@ impl WheretiApp {
                     let name = row.path.rsplit('\\').next().unwrap_or(&row.path);
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, i == selected, name));
                     let painter = ui.painter_at(tile.expand(2.0));
-                    let is_sel = i == selected;
-                    if is_sel {
+                    let is_sel = i == selected || picked.contains(&i);
+                    if i == selected {
                         selected_rect = Some(tile);
                     }
                     let fill = if is_sel { p.accent_soft } else if resp.hovered() { p.hover } else { p.surface };
@@ -2494,6 +2691,10 @@ impl WheretiApp {
                 update_link = true;
             }
         }
+        if !self.picked.is_empty() && self.page == Page::Search {
+            update_link = false;
+            left = Some((trn!("{n} result selected|{n} results selected", self.picked.len()), p.text2));
+        }
         if let Some(msg) = self.shown_message() {
             left = Some((msg.to_string(), p.warn));
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -2539,10 +2740,25 @@ impl WheretiApp {
 impl eframe::App for WheretiApp {
     /// Runs even while the window is hidden (tray, hotkey, second launch).
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.hwnd.is_none() {
+            // before eframe shows it: where it was last time
+            self.hwnd = crate::win::hwnd(frame);
+            if let (Some(hwnd), Some(place)) = (self.hwnd, self.settings.window) {
+                self.maximize = crate::win::put(hwnd, place) && place.maximized;
+                // (started in the tray: when it is shown, not before)
+                if self.maximize && !self.hide_at_start {
+                    self.maximize = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                }
+            }
+        }
         self.keep_hidden_at_start(ctx, frame);
         if Requests::take(&self.requests.quit) {
             if self.visible && self.page == Page::Welcome {
                 crate::welcome::seen(self);
+            }
+            if self.visible {
+                self.remember_place();
             }
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -2590,7 +2806,7 @@ impl eframe::App for WheretiApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // The close button hides the window to the tray; "Ieșire" really quits.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() {
@@ -2620,9 +2836,7 @@ impl eframe::App for WheretiApp {
         let p = Palette::of(&ctx, self.accent);
         // the "?" panel floats above everything (placed under last frame's search field)
         self.help_panel(&ctx, &p);
-        if self.hwnd.is_none() {
-            self.hwnd = crate::win::hwnd(frame);
-        }
+
         // Title bar in our colours, refreshed when the theme changes.
         if self.styled_theme != Some(ctx.theme()) {
             if let Some(hwnd) = self.hwnd {
@@ -3072,6 +3286,7 @@ impl WheretiApp {
                     (r"path:C:\Users".to_string(), tr("Only inside a folder")),
                     ("mine:".to_string(), tr("Only your own files, without programs and system files")),
                     ("dupe: size:>100mb".to_string(), tr("Identical files: the copies you could delete to free space")),
+                    ("unread:".to_string(), tr("Documents whose text could not be read")),
                 ],
             ),
             (
@@ -3144,7 +3359,7 @@ impl WheretiApp {
                         ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(tr(
-                                "Enter opens · Ctrl+Enter shows in Explorer · F2 renames · Delete moves to the Recycle Bin · Ctrl+C copies the file · Ctrl+Shift+C copies its path · Ctrl+1 to Ctrl+6 pick the tab",
+                                "Enter opens · Ctrl+Enter shows in Explorer · F2 renames · Delete moves to the Recycle Bin · Ctrl+C copies the file · Ctrl+Shift+C copies its path · Ctrl+1 to Ctrl+6 pick the tab · Shift+arrows, Shift+click or Ctrl+click select several",
                             ))
                             .size(13.0)
                             .color(p.text2),
@@ -3650,7 +3865,9 @@ struct Renaming {
 enum Finished {
     Opened { path: String, generation: u64, result: Result<(), String> },
     Copied(Result<(), String>),
-    Deleted { path: String, permanent: bool, result: Result<bool, String> },
+    /// Those of the files asked for that are gone now.
+    Deleted { permanent: bool, result: Result<Vec<String>, String> },
+    ServiceStarted(Result<(), String>),
     Renamed { path: String, new_path: String, result: Result<bool, String> },
 }
 

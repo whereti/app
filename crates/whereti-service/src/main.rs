@@ -230,7 +230,9 @@ fn control(start: bool) -> Result<(), String> {
     let service = manager
         .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP)
         .map_err(|e| e.to_string())?;
-    if start {
+    if start && matches!(service.query_status().map(|s| s.current_state), Ok(ServiceState::Running | ServiceState::StartPending)) {
+        println!("it is running already");
+    } else if start {
         service.start::<&str>(&[]).map_err(|e| e.to_string())?;
         println!("started");
     } else {

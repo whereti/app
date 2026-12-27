@@ -402,8 +402,19 @@ impl Preview {
                     area = area.vertical_scroll_offset(0.0);
                 }
                 area.show(ui, |ui| {
-                    let (pos, galley, _) = egui::Label::new(job.clone()).wrap().layout_in_ui(ui);
-                    ui.painter().galley(pos, galley.clone(), p.text);
+                    // selectable and read out, as any label; laid out here
+                    // for the place of the first match
+                    let label = egui::Label::new(job.clone()).wrap().selectable(true);
+                    let (pos, galley, response) = label.layout_in_ui(ui);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, galley.text()));
+                    egui::text_selection::LabelSelectionState::label_text_selection(
+                        ui,
+                        &response,
+                        pos,
+                        galley.clone(),
+                        p.text,
+                        Stroke::NONE,
+                    );
                     if self.scroll_to_match {
                         self.scroll_to_match = false;
                         if let Some(c) = first {

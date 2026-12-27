@@ -37,6 +37,90 @@ pub fn is_shown(hwnd: HWND) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() }
 }
 
+/// Where a window is on the desktop, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} {} {}{}", self.x, self.y, self.w, self.h, if self.maximized { " max" } else { "" })
+    }
+}
+
+impl Place {
+    /// As `Display` writes it; nothing for what is no window's size.
+    pub fn parse(s: &str) -> Option<Place> {
+        let mut parts = s.split_whitespace();
+        let mut n = || parts.next()?.parse::<i32>().ok();
+        let (x, y, w, h) = (n()?, n()?, n()?, n()?);
+        let sane = (100..=20_000).contains(&w) && (100..=20_000).contains(&h) && x.abs() < 100_000 && y.abs() < 100_000;
+        sane.then_some(Place { x, y, w, h, maximized: parts.next() == Some("max") })
+    }
+}
+
+/// Where the window is now. Maximized or minimized, its ordinary place is
+/// the one it had `before`.
+pub fn place(hwnd: HWND, before: Option<Place>) -> Option<Place> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
+    let mut r = windows::Win32::Foundation::RECT::default();
+    // SAFETY: reads the window's state into a valid RECT.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return before;
+        }
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        let now = Place { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, maximized: false };
+        if IsZoomed(hwnd).as_bool() {
+            // never seen in its ordinary place: a little inside the screen
+            let inside = Place { x: now.x + 60, y: now.y + 60, w: now.w - 120, h: now.h - 120, maximized: true };
+            return Some(Place { maximized: true, ..before.unwrap_or(inside) });
+        }
+        Some(now)
+    }
+}
+
+/// Puts the window back there, if enough of it would be on a screen that is
+/// connected now.
+pub fn put(hwnd: HWND, p: Place) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    let r = RECT { left: p.x, top: p.y, right: p.x + p.w, bottom: p.y + p.h };
+    // SAFETY: plain calls on a valid window and structures of the right size.
+    unsafe {
+        let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        if monitor.is_invalid() {
+            return false;
+        }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || !reachable(&r, &info.rcWork) {
+            return false;
+        }
+        // twice: moved to a screen of another scale, it is resized for it
+        for _ in 0..2 {
+            if SetWindowPos(hwnd, None, p.x, p.y, p.w, p.h, SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Can the window at `r` be taken hold of on a screen with this work area:
+/// is its title bar there, and a good part of its width?
+fn reachable(r: &windows::Win32::Foundation::RECT, work: &windows::Win32::Foundation::RECT) -> bool {
+    let wide = r.right.min(work.right) - r.left.max(work.left);
+    wide >= 200.min(r.right - r.left) && r.top >= work.top - 10 && r.top <= work.bottom - 60
+}
+
 fn colorref(c: Color32) -> COLORREF {
     COLORREF(c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16)
 }
@@ -84,13 +168,51 @@ fn shell_item(path: &str) -> Result<IShellItem, String> {
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None::<&IBindCtx>) }.map_err(|e| e.message())
 }
 
-/// Starts a shell drag of one file or folder: drop it on Explorer, the
+/// What Explorer makes of these files together (`handler`: a data object to
+/// drag or copy, their menu). They may be in several folders.
+fn bind<T: Interface>(paths: &[String], handler: &windows::core::GUID) -> Result<T, String> {
+    // SAFETY: COM calls on shell items we just made.
+    unsafe {
+        match paths {
+            [one] => shell_item(one)?.BindToHandler(None::<&IBindCtx>, handler),
+            _ => items(paths)?.BindToHandler(None::<&IBindCtx>, handler),
+        }
+    }
+    .map_err(|e| e.message())
+}
+
+/// Several files as one shell object.
+fn items(paths: &[String]) -> Result<windows::Win32::UI::Shell::IShellItemArray, String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{Common::ITEMIDLIST, SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
+    let mut lists: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+    let mut result = Ok(());
+    for p in paths {
+        let mut list = std::ptr::null_mut();
+        // SAFETY: a valid string and out-pointer; the list is freed below.
+        match unsafe { SHParseDisplayName(&HSTRING::from(p.as_str()), None::<&IBindCtx>, &mut list, 0, None) } {
+            Ok(()) => lists.push(list),
+            Err(e) => {
+                result = Err(e.message());
+                break;
+            }
+        }
+    }
+    // SAFETY: the lists Windows just gave us; the array keeps its own copies.
+    let array = result.and_then(|()| unsafe { SHCreateShellItemArrayFromIDLists(&lists) }.map_err(|e| e.message()));
+    for list in lists {
+        // SAFETY: allocated by SHParseDisplayName.
+        unsafe { CoTaskMemFree(Some(list.cast())) };
+    }
+    array
+}
+
+/// Starts a shell drag of files or folders: drop them on Explorer, the
 /// desktop, a mail or chat window… Windows draws the drag image.
-pub fn drag_file(hwnd: HWND, path: &str) -> Result<(), String> {
-    let item = shell_item(path)?;
+pub fn drag_files(hwnd: HWND, paths: &[String]) -> Result<(), String> {
     // SAFETY: COM calls on the UI thread (OLE is initialised by winit).
     unsafe {
-        let data: IDataObject = item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject).map_err(|e| e.message())?;
+        let data: IDataObject = bind(paths, &BHID_DataObject)?;
         SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
             .map(|_| ())
             .map_err(|e| e.message())
@@ -127,16 +249,15 @@ unsafe extern "system" fn menu_subclass(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Shows the real Explorer context menu for `path` (Open with, Send to,
+/// Shows the real Explorer context menu for `paths` (Open with, Send to,
 /// Copy, Properties, and items other programs add), at `at` (pixels in the
 /// window: opened from the keyboard) or at the mouse. Returns whether a
 /// command was chosen.
-pub fn context_menu(hwnd: HWND, path: &str, at: Option<(i32, i32)>) -> Result<bool, String> {
+pub fn context_menu(hwnd: HWND, paths: &[String], at: Option<(i32, i32)>) -> Result<bool, String> {
     const FIRST_ID: u32 = 1;
-    let item = shell_item(path)?;
     // SAFETY: COM and menu calls on the UI thread; every handle is released below.
     unsafe {
-        let cm: IContextMenu = item.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject).map_err(|e| e.message())?;
+        let cm: IContextMenu = bind(paths, &BHID_SFUIObject)?;
         let menu = CreatePopupMenu().map_err(|e| e.message())?;
         let shown = (|| -> Result<bool, String> {
             cm.QueryContextMenu(menu, 0, FIRST_ID, 0x7FFF, CMF_NORMAL).ok().map_err(|e| e.message())?;
@@ -233,15 +354,35 @@ fn file_operation(
     }
 }
 
-/// Moves a file or folder to the Recycle Bin, as Delete does in Explorer
+/// Moves files or folders to the Recycle Bin, as Delete does in Explorer
 /// (Windows asks first if the user set it so, and warns when the item is
 /// too large for the Bin or on a drive without one). `permanent`: on a
 /// drive without a Recycle Bin, after the user said yes in whereti; then
-/// Windows does not ask a second time.
-pub fn recycle(owner: Option<HWND>, path: &str, permanent: bool) -> Result<bool, String> {
-    let item = shell_item(path)?;
-    // SAFETY: a valid shell item; no progress sink.
-    file_operation(owner, permanent, |op| unsafe { op.DeleteItem(&item, None::<&IFileOperationProgressSink>) })
+/// Windows does not ask a second time. Returns those that are gone (the user
+/// can skip some, or say no).
+pub fn recycle(owner: Option<HWND>, paths: &[String], permanent: bool) -> Result<Vec<String>, String> {
+    let done = match paths {
+        [one] => {
+            let item = shell_item(one)?;
+            // SAFETY: a valid shell item; no progress sink.
+            file_operation(owner, permanent, |op| unsafe { op.DeleteItem(&item, None::<&IFileOperationProgressSink>) })
+        }
+        _ => {
+            let items = items(paths)?;
+            // SAFETY: a valid shell item array.
+            file_operation(owner, permanent, |op| unsafe { op.DeleteItems(&items) })
+        }
+    };
+    let gone: Vec<String> = paths
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+        .cloned()
+        .collect();
+    match done {
+        // stopped half way: those already gone still are
+        Err(e) if gone.is_empty() => Err(e),
+        _ => Ok(gone),
+    }
 }
 
 /// Renames a file or folder in place (`name`: the new name only).
@@ -251,15 +392,14 @@ pub fn rename(owner: Option<HWND>, path: &str, name: &str) -> Result<bool, Strin
     file_operation(owner, false, |op| unsafe { op.RenameItem(&item, &HSTRING::from(name), None::<&IFileOperationProgressSink>) })
 }
 
-/// Puts the file itself on the clipboard, as Ctrl+C does in Explorer:
-/// pasting in a folder, a mail or a chat pastes the file. On a thread
+/// Puts the files themselves on the clipboard, as Ctrl+C does in Explorer:
+/// pasting in a folder, a mail or a chat pastes the files. On a thread
 /// where OLE is initialised.
-pub fn copy_file(path: &str) -> Result<(), String> {
-    let item = shell_item(path)?;
+pub fn copy_files(paths: &[String]) -> Result<(), String> {
     // SAFETY: COM calls on an OLE thread; flushing keeps the data after
     // whereti quits (or this thread ends).
     unsafe {
-        let data: IDataObject = item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject).map_err(|e| e.message())?;
+        let data: IDataObject = bind(paths, &BHID_DataObject)?;
         windows::Win32::System::Ole::OleSetClipboard(&data).map_err(|e| e.message())?;
         let _ = windows::Win32::System::Ole::OleFlushClipboard();
     }
@@ -582,5 +722,35 @@ mod tests {
     fn the_drives_of_every_account_are_not_our_own() {
         let windows = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         assert!(!own_drives().iter().any(|d| d.root.eq_ignore_ascii_case(&format!(r"{windows}\"))));
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn the_windows_place_reads_back_and_nonsense_is_refused() {
+        for p in [
+            Place { x: -1900, y: 40, w: 900, h: 620, maximized: false },
+            Place { x: 10, y: 0, w: 1200, h: 800, maximized: true },
+        ] {
+            assert_eq!(Place::parse(&p.to_string()), Some(p));
+        }
+        for bad in ["", "1 2 3", "0 0 5 5", "0 0 900 x", "9999999 0 900 620"] {
+            assert_eq!(Place::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_window_is_put_back_only_where_it_can_be_reached() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let at = |x, y| RECT { left: x, top: y, right: x + 900, bottom: y + 620 };
+        assert!(reachable(&at(500, 200), &screen));
+        assert!(reachable(&at(1500, 700), &screen), "partly outside, as the user left it");
+        assert!(!reachable(&at(1800, 200), &screen), "a sliver at the edge");
+        assert!(!reachable(&at(500, 1030), &screen), "its title bar behind the taskbar");
+        assert!(!reachable(&at(500, -300), &screen), "its title bar above the screen");
     }
 }

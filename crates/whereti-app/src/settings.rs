@@ -46,6 +46,8 @@ pub struct SettingsState {
     pub remember_searches: bool,
     /// Show files on drives that are not connected now, in grey.
     pub away_files: bool,
+    /// Where the window was, and how large.
+    pub window: Option<crate::win::Place>,
     /// The welcome page asked about recognising objects and animals in
     /// photos (asked once; the switch stays in Settings > Search).
     pub photo_tags_asked: bool,
@@ -113,6 +115,7 @@ impl SettingsState {
             learn: true,
             remember_searches: true,
             away_files: true,
+            window: None,
             photo_tags_asked: false,
             config: None,
             exclusions: Vec::new(),
@@ -135,6 +138,7 @@ impl SettingsState {
                     Some(("learn", "off")) => s.learn = false,
                     Some(("searches", "off")) => s.remember_searches = false,
                     Some(("away_files", "off")) => s.away_files = false,
+                    Some(("window", v)) => s.window = crate::win::Place::parse(v),
                     Some(("photo_tags_asked", "yes")) => s.photo_tags_asked = true,
                     _ => {}
                 }
@@ -178,6 +182,9 @@ impl SettingsState {
         }
         if !self.away_files {
             text.push_str("away_files=off\n");
+        }
+        if let Some(w) = &self.window {
+            text.push_str(&format!("window={w}\n"));
         }
         if self.photo_tags_asked {
             text.push_str("photo_tags_asked=yes\n");
@@ -429,6 +436,17 @@ fn search(app: &mut WheretiApp, ui: &mut egui::Ui, p: &Palette) {
             ui.painter().rect_filled(done, 3.0, p.accent);
             let text = crate::app::content_progress(&c, app.content_eta(&c));
             ui.painter().text(area.min + Vec2::new(0.0, 15.0), egui::Align2::LEFT_TOP, text, FontId::proportional(12.0), p.text2);
+        }
+        // the documents it could not read, never a secret
+        let unread = status.as_ref().map_or(0, |s| s.content.failed);
+        if unread > 0 {
+            line(ui, p);
+            let title = trn!("{n} document could not be read|{n} documents could not be read", unread);
+            row(ui, p, &title, tr("Damaged, protected by a password, or too large. They are found by name, not by their text."), |ui| {
+                if button(ui, p, tr("Show them"), false).clicked() {
+                    app.search_for("unread:");
+                }
+            });
         }
     });
     ui.add_space(14.0);
