@@ -565,3 +565,24 @@ fn a_build_folder_made_live_stays_out_when_its_project_is_deleted() {
     assert!(!s.needs_rescan);
     assert!(hits(&idx, "fotos").is_empty());
 }
+
+#[test]
+fn one_volume_as_a_scan_is_that_volume_and_no_other() {
+    let (c, d) = (Model::new(5), Model::new(6));
+    let scan = |letter, serial, m: &Model| VolumeScan { letter, serial, journal_id: 9, next_usn: 7, scan: m.scan() };
+    let mut idx = build(vec![scan('C', 1, &c), scan('D', 2, &d)], &exclusions()).0;
+    // (rebuilt from it, D is what a fresh build of D alone gives)
+    let only_d = idx.volume_scan('D').unwrap();
+    assert_eq!((only_d.letter, only_d.serial, only_d.journal_id, only_d.next_usn), ('D', 2, 9, 7));
+    let again = build(vec![only_d], &exclusions()).0;
+    let want = build(vec![scan('D', 2, &d)], &exclusions()).0;
+    assert_eq!(again.canonical(), want.canonical());
+    // unplugged: the same files, under its mark; its id stays
+    idx.set_ids(vec!['C', 'D']);
+    idx.set_letter(1, '\u{E000}');
+    assert!(idx.volume_scan('D').is_none());
+    let mut away = idx.volume_scan('\u{E000}').unwrap();
+    away.letter = 'D';
+    assert_eq!(build(vec![away], &exclusions()).0.canonical(), want.canonical());
+    assert_eq!((idx.volume_by_id('D'), idx.volume_id(1)), (Some(1), 'D'));
+}

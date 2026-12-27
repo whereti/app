@@ -1323,10 +1323,10 @@ impl Worker {
         // what the new exclusions bring back is found when they are read
         // again, as they return (WALKED: no journal to go on from)
         let away: Vec<char> = letters.iter().copied().filter(|&l| is_away(l)).collect();
-        let mut scans = if away.is_empty() {
-            Vec::new()
-        } else {
-            self.shared.index.read().as_ref().expect("index").volume_scans(&away)
+        let mut scans: Vec<VolumeScan> = {
+            let guard = self.shared.index.read();
+            let idx = guard.as_ref().expect("index");
+            away.iter().filter_map(|&l| idx.volume_scan(l)).collect()
         };
         for s in &mut scans {
             (s.journal_id, s.next_usn) = (WALKED, 0);
@@ -1549,7 +1549,7 @@ impl Worker {
                 guard.as_ref().and_then(|idx| {
                     // walked before too (an MFT's numbers mean nothing to a walk)
                     let v = idx.volumes().iter().find(|v| v.journal_id == WALKED && walk::same_volume(v.serial, d.serial))?;
-                    idx.volume_scans(&[v.letter()]).pop()
+                    idx.volume_scan(v.letter())
                 })
             };
             if let Some(b) = before {

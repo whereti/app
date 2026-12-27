@@ -599,9 +599,63 @@ impl NameIndex {
         idx
     }
 
-    /// These volumes as scans, to build another index with them.
-    pub fn volume_scans(&self, letters: &[char]) -> Vec<VolumeScan> {
-        self.to_scans().into_iter().filter(|s| letters.contains(&s.letter)).collect()
+    /// One volume as a scan, to build another index with it. Only that
+    /// volume is gone through, however large the others are.
+    pub fn volume_scan(&self, letter: char) -> Option<VolumeScan> {
+        let v = self.volume_index(letter)?;
+        let mut rec_of: HashMap<u32, u64> = HashMap::new();
+        for (r, &f) in self.rec_maps[v].iter().enumerate().filter(|(_, &f)| f != NO_PARENT) {
+            for &e in std::iter::once(&f).chain(self.links.get(&f).into_iter().flatten()) {
+                rec_of.insert(e, r as u64);
+            }
+        }
+        let mut entries: Vec<u32> = rec_of.keys().copied().collect();
+        entries.sort_unstable();
+        let info = &self.volumes[v];
+        let mut out =
+            VolumeScan { letter: info.letter(), serial: info.serial, journal_id: info.journal_id, next_usn: info.next_usn, scan: MftScan::default() };
+        for i in entries {
+            self.push_to_scan(i, |e| rec_of.get(&e).copied(), &mut out.scan);
+        }
+        Some(out)
+    }
+
+    /// Adds entry `i` to a scan, unless it is gone. `rec_of`: the record of
+    /// an entry.
+    fn push_to_scan(&self, i: u32, rec_of: impl Fn(u32) -> Option<u64>, scan: &mut MftScan) {
+        let f = self.flags[i as usize];
+        let Some(record) = rec_of(i).filter(|_| f & FLAG_GONE == 0) else { return };
+        let is_root = f & FLAG_ROOT != 0;
+        let parent = if is_root {
+            ROOT_RECORD
+        } else {
+            match self.parent(i).and_then(rec_of) {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        let mut attributes = 0;
+        if f & FLAG_HIDDEN != 0 {
+            attributes |= 0x2;
+        }
+        if f & FLAG_SYSTEM != 0 {
+            attributes |= 0x4;
+        }
+        if f & FLAG_CLOUD != 0 {
+            attributes |= 0x0040_0000;
+        }
+        scan.push(
+            MftEntry {
+                record,
+                parent,
+                size: self.size[i as usize],
+                modified: self.mtime[i as usize] as u64 * 600_000_000,
+                attributes,
+                is_dir: f & FLAG_DIR != 0,
+                ..Default::default()
+            },
+            if is_root { "." } else { self.name(i) },
+        );
     }
 
     /// Converts the live entries back into per-volume scans.
@@ -647,43 +701,9 @@ impl NameIndex {
             s.scan.entries.reserve_exact(entries);
             s.scan.names.reserve_exact(bytes);
         }
+        let record = |e: u32| Some(rec_of[e as usize]).filter(|&r| r != u64::MAX);
         for i in 0..self.len() as u32 {
-            let f = self.flags[i as usize];
-            let record = rec_of[i as usize];
-            if f & FLAG_GONE != 0 || record == u64::MAX {
-                continue;
-            }
-            let is_root = f & FLAG_ROOT != 0;
-            let parent = if is_root {
-                ROOT_RECORD
-            } else {
-                match self.parent(i).map(|p| rec_of[p as usize]) {
-                    Some(p) if p != u64::MAX => p,
-                    _ => continue,
-                }
-            };
-            let mut attributes = 0;
-            if f & FLAG_HIDDEN != 0 {
-                attributes |= 0x2;
-            }
-            if f & FLAG_SYSTEM != 0 {
-                attributes |= 0x4;
-            }
-            if f & FLAG_CLOUD != 0 {
-                attributes |= 0x0040_0000;
-            }
-            scans[self.volume[i as usize] as usize].scan.push(
-                MftEntry {
-                    record,
-                    parent,
-                    size: self.size[i as usize],
-                    modified: self.mtime[i as usize] as u64 * 600_000_000,
-                    attributes,
-                    is_dir: f & FLAG_DIR != 0,
-                    ..Default::default()
-                },
-                if is_root { "." } else { self.name(i) },
-            );
+            self.push_to_scan(i, record, &mut scans[self.volume[i as usize] as usize].scan);
         }
         scans
     }
