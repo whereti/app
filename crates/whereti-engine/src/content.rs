@@ -1435,16 +1435,10 @@ impl Content {
             // while nobody is at the PC (locked, screen saver), four times
             // that while the CPU stays busy or on battery. A stop or a new
             // plan ends it.
-            let rest = if slow || system::on_battery() {
-                took * 4
-            } else if self.recent_hint().1 {
-                took / 4
-            } else {
-                took
-            };
+            let rest = rest_after(took, slow || system::on_battery(), self.recent_hint().1);
             let mut wake = self.wake.lock();
             if !*wake && !self.stopping() {
-                self.wake_cv.wait_for(&mut wake, rest.max(Duration::from_millis(5)));
+                self.wake_cv.wait_for(&mut wake, rest);
             }
         }
         index.commit().map_err(|e| e.to_string())?;
@@ -2655,6 +2649,23 @@ fn forget(known: &mut HashMap<u64, Indexed>, forgotten: &mut HashMap<u64, Indexe
     });
 }
 
+/// How long to rest after a file that took `took`: as long; four times that
+/// when it should go slowly, a quarter of it when nobody is at the PC. A PC
+/// that slept in the middle of a file makes it look hours long (the clock
+/// goes on meanwhile), so no file counts for more than `REST_MOST`.
+fn rest_after(took: Duration, slowly: bool, away: bool) -> Duration {
+    const REST_MOST: Duration = Duration::from_secs(60);
+    let took = took.min(REST_MOST);
+    let rest = if slowly {
+        took * 4
+    } else if away {
+        took / 4
+    } else {
+        took
+    };
+    rest.max(Duration::from_millis(5))
+}
+
 /// After a write failed: `known` is what the index really has (`written`).
 /// The files whose change was lost, and those that already waited, are to be
 /// read again.
@@ -2804,6 +2815,17 @@ pub fn validate_folders(paths: &[String]) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pc_that_slept_during_a_file_does_not_rest_for_hours() {
+        let s = Duration::from_secs;
+        assert_eq!(rest_after(s(8), false, false), s(8));
+        assert_eq!(rest_after(s(8), true, false), s(32));
+        assert_eq!(rest_after(s(8), false, true), s(2));
+        assert_eq!(rest_after(Duration::ZERO, false, false), Duration::from_millis(5));
+        // ten hours asleep
+        assert_eq!(rest_after(s(36_000), false, false), s(60));
+    }
+
     #[test]
     fn what_a_failed_write_lost_is_read_again() {
         let file = |modified| Indexed { size: 1, modified, status: Status::Ok };
