@@ -183,12 +183,10 @@ pub fn install(log: &mut dyn FnMut(&str)) -> Result<(), String> {
 fn put_in_place(dir: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
     log("Copying the files…");
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut files = Replacing::default();
     for (name, packed) in PAYLOAD {
         let bytes = unpack(packed).map_err(|e| format!("the installer is damaged ({name}: {e})"))?;
-        write_file(&dir.join(name), &bytes)?;
-    }
-    for name in RETIRED {
-        let _ = std::fs::remove_file(dir.join(name));
+        files.write(&dir.join(name), &bytes)?;
     }
     if !is_uninstaller(dir)? {
         // through the handle held since the start, never by the path again
@@ -197,7 +195,11 @@ fn put_in_place(dir: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
         std::io::Seek::seek(&mut own, std::io::SeekFrom::Start(0))
             .and_then(|_| std::io::Read::read_to_end(&mut own, &mut bytes))
             .map_err(|e| format!("cannot read the installer: {e}"))?;
-        write_file(&dir.join("uninstall.exe"), &bytes)?;
+        files.write(&dir.join("uninstall.exe"), &bytes)?;
+    }
+    files.finish()?;
+    for name in RETIRED {
+        let _ = std::fs::remove_file(dir.join(name));
     }
     // listed in Settings > Apps before the firewall rule and the service,
     // which can still fail: the files on disk can be removed from there
@@ -306,45 +308,101 @@ fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Writes next to the target, then renames: a half-written program is never
-/// left behind. A file still held open (a whereti in another user's session,
-/// an antivirus scan) is moved aside, which Windows allows even for a running
-/// program, and deleted at the next install or restart.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("new");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    let mut attempt = 0;
-    let err = loop {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt == 7 => break e,
-            // a process that was just stopped may hold the file a moment longer
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-    };
-    let fail = |what: &str, e: std::io::Error| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot {what} {}: {e}", path.display())
-    };
-    // nothing there to move aside (a first install): the rename's own error says why
-    if std::fs::symlink_metadata(path).is_err() {
-        return Err(fail("write", err));
-    }
-    let aside = aside_name(path);
-    std::fs::rename(path, &aside).map_err(|e| fail("replace", e))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // the old program goes back in its place
-        let _ = std::fs::rename(&aside, path);
-        return Err(fail("replace", e));
-    }
-    delete_at_restart(&aside);
-    Ok(())
+/// The programs of a version, put in place all or none: whereti never runs
+/// with some of the old and some of the new. First every new file is written
+/// next to its target (a full disk stops here, with nothing changed), then
+/// each old one is moved aside and the new one takes its place. When one
+/// cannot, those replaced go back. A file still in use can be moved aside
+/// too (Windows allows it even for a running program); it is deleted at the
+/// next install or restart.
+#[derive(Default)]
+struct Replacing {
+    /// The targets whose new file is written beside them.
+    written: Vec<PathBuf>,
 }
 
-/// The ending of a program moved aside by `write_file`.
+impl Replacing {
+    fn new_file(path: &Path) -> PathBuf {
+        path.with_extension("new")
+    }
+
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let new = Self::new_file(path);
+        self.written.push(path.to_path_buf());
+        std::fs::write(&new, bytes).map_err(|e| format!("cannot write {}: {e}", new.display()))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        // (target, where the old file is; `None`: there was none)
+        let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::new();
+        for path in &self.written {
+            match Self::swap(path) {
+                Ok(aside) => done.push((path, aside)),
+                Err(e) => {
+                    for (path, aside) in done.into_iter().rev() {
+                        // out of the way even if something runs it already
+                        if std::fs::remove_file(path).is_err() {
+                            let _ = std::fs::rename(path, aside_name(path));
+                        }
+                        if let Some(aside) = aside {
+                            let _ = patiently(|| std::fs::rename(&aside, path));
+                        }
+                    }
+                    return Err(format!("{e}. The files are as they were."));
+                }
+            }
+        }
+        for aside in done.into_iter().filter_map(|d| d.1) {
+            if std::fs::remove_file(&aside).is_err() {
+                delete_at_restart(&aside);
+            }
+        }
+        Ok(())
+    }
+
+    /// The new file takes the place of the old one, which is moved aside.
+    fn swap(path: &Path) -> Result<Option<PathBuf>, String> {
+        let fail = |e: std::io::Error| format!("cannot replace {}: {e}", path.display());
+        let aside = match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let aside = aside_name(path);
+                patiently(|| std::fs::rename(path, &aside)).map_err(fail)?;
+                Some(aside)
+            }
+            Err(_) => None,
+        };
+        if let Err(e) = patiently(|| std::fs::rename(Self::new_file(path), path)) {
+            if let Some(aside) = &aside {
+                let _ = patiently(|| std::fs::rename(aside, path));
+            }
+            return Err(fail(e));
+        }
+        Ok(aside)
+    }
+}
+
+impl Drop for Replacing {
+    /// What was written and not used goes away.
+    fn drop(&mut self) {
+        for path in &self.written {
+            let _ = std::fs::remove_file(Self::new_file(path));
+        }
+    }
+}
+
+/// Tries for two seconds: a process that was just stopped, or an antivirus,
+/// may hold a file a moment longer.
+fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 0..7 {
+        if f().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    f()
+}
+
+/// The ending of a program moved aside by `Replacing`.
 const OLD: &str = ".old";
 
 /// A name of its own for a file moved aside (`whereti.exe.<time>.old`).
@@ -536,15 +594,21 @@ fn start_service() -> Result<(), String> {
     Ok(())
 }
 
-/// On an update the service is registered already: its program and its
-/// start are set again as a first install sets them, so it runs the
-/// program just installed even if an older whereti or someone changed them.
+/// On an update the service is registered already: its program, its start
+/// and what Windows does when it fails are set again as a first install sets
+/// them (whereti-service install), so it runs the program just installed
+/// even if an older whereti or someone changed them.
 fn configure_service(exe: &Path) -> Result<(), String> {
-    use windows_service::service::{ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType};
+    use windows_service::service::{
+        ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions, ServiceFailureResetPeriod,
+        ServiceInfo, ServiceStartType, ServiceType,
+    };
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     let fail = |e| format!("cannot set up the search service: {}", scm_text(e));
     let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(fail)?;
-    let s = m.open_service(SERVICE, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG).map_err(fail)?;
+    // (START: asked for by Windows to set a restart)
+    let access = ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+    let s = m.open_service(SERVICE, access).map_err(fail)?;
     let config = s.query_config().map_err(fail)?;
     let info = ServiceInfo {
         name: SERVICE.into(),
@@ -559,7 +623,16 @@ fn configure_service(exe: &Path) -> Result<(), String> {
         account_name: None,
         account_password: None,
     };
-    s.change_config(&info).map_err(fail)
+    s.change_config(&info).map_err(fail)?;
+    let restart = |secs| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(secs) };
+    s.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart(5), restart(30), restart(60)]),
+    })
+    .map_err(fail)?;
+    s.set_failure_actions_on_non_crash_failures(true).map_err(fail)
 }
 
 /// Removes the service from Windows, through the Service Control Manager:
@@ -977,6 +1050,48 @@ pub fn remove_user_settings() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_version_is_put_in_place_whole_or_not_at_all() {
+        use super::Replacing;
+        let dir = std::env::temp_dir().join(format!("whereti-setup-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.exe"), dir.join("b.exe"), dir.join("c.dll"));
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).ok();
+        let names = || {
+            let mut n: Vec<String> =
+                std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        std::fs::write(&a, "a1").unwrap();
+        std::fs::write(&b, "b1").unwrap();
+        // the last one cannot be put in place (its new file is taken away,
+        // as an antivirus would): the others go back, and c, new, is gone
+        let mut files = Replacing::default();
+        files.write(&a, b"a2").unwrap();
+        files.write(&c, b"c2").unwrap();
+        files.write(&b, b"b2").unwrap();
+        std::fs::remove_file(Replacing::new_file(&b)).unwrap();
+        assert!(files.finish().is_err());
+        assert_eq!((read(&a).as_deref(), read(&b).as_deref(), read(&c)), (Some("a1"), Some("b1"), None));
+        assert_eq!(names(), ["a.exe", "b.exe"]);
+        // stopped before the end (a full disk): nothing changed, nothing left
+        let mut files = Replacing::default();
+        files.write(&a, b"a2").unwrap();
+        drop(files);
+        assert_eq!((read(&a).as_deref(), names()), (Some("a1"), vec!["a.exe".to_string(), "b.exe".to_string()]));
+        // and all of them
+        let mut files = Replacing::default();
+        for (p, text) in [(&a, "a2"), (&b, "b2"), (&c, "c2")] {
+            files.write(p, text.as_bytes()).unwrap();
+        }
+        files.finish().unwrap();
+        assert_eq!((read(&a).as_deref(), read(&b).as_deref(), read(&c).as_deref()), (Some("a2"), Some("b2"), Some("c2")));
+        assert_eq!(names(), ["a.exe", "b.exe", "c.dll"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_answer_about_starting_with_windows_is_noted_once() {
         use super::with_autostart_asked as noted;
